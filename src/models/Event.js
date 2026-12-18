@@ -29,6 +29,17 @@ const coHostSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+const registrationQuestionSchema = new mongoose.Schema(
+  {
+    key: { type: String, required: true },
+    label: { type: String, required: true },
+    type: { type: String, enum: ["text", "textarea", "select"], default: "text" },
+    options: { type: [String], default: [] },
+    required: { type: Boolean, default: false },
+  },
+  { _id: false },
+);
+
 const eventSchema = new mongoose.Schema(
   {
     organizer: {
@@ -125,6 +136,28 @@ const eventSchema = new mongoose.Schema(
     installmentMinimumPercent: { type: Number, min: 10, max: 90, default: 30 },
     installmentDueAt: { type: Date },
     reservedTickets: { type: Number, default: 0, min: 0 },
+
+    /* ── Guest registration & guest management ── */
+    /* Extra questions every guest answers (meal, arrival time, …).
+       Full name, email and phone are always collected. */
+    registrationQuestions: { type: [registrationQuestionSchema], default: [] },
+
+    /* Organizer's own message printed in the QR ticket email. */
+    ticketEmailMessage: { type: String, trim: true, maxlength: 2000, default: "" },
+
+    /* Guests may step out and come back in on the same QR code. */
+    allowReentry: { type: Boolean, default: false },
+
+    /* Block a second public registration/purchase with the same email. */
+    oneTicketPerEmail: { type: Boolean, default: false },
+
+    /* Private allocations, kept entirely separate from public ticketing.
+       0 = no cap. Never exposed on public endpoints. */
+    inviteAllocations: {
+      invite: { type: Number, min: 0, default: 0 },
+      complimentary: { type: Number, min: 0, default: 0 },
+      partner: { type: Number, min: 0, default: 0 },
+    },
 
     cancelledAt: Date,
     cancelReason: String,
