@@ -145,8 +145,121 @@ export async function resolvePaystackAccount({ accountNumber, bankCode }) {
   return body.data || null;
 }
 
+function normalizeTransfer(transfer = {}) {
+  const details = transfer.recipient?.details || {};
+  return {
+    id: transfer.id,
+    amount: Number(transfer.amount || 0) / 100,
+    fee: Number(transfer.fee_charged ?? transfer.fees ?? 0) / 100,
+    currency: transfer.currency || "NGN",
+    status: transfer.status || "",
+    reason: transfer.reason || "",
+    reference: transfer.reference || "",
+    transferCode: transfer.transfer_code || "",
+    recipientName: details.account_name || transfer.recipient?.name || "",
+    bankName: details.bank_name || "",
+    accountLast4: String(details.account_number || "").slice(-4),
+    createdAt: transfer.createdAt || transfer.created_at || null,
+    transferredAt: transfer.transferred_at || null,
+  };
+}
+
+function normalizeTransaction(tx = {}) {
+  return {
+    id: tx.id,
+    amount: Number(tx.amount || 0) / 100,
+    fees: Number(tx.fees || 0) / 100,
+    currency: tx.currency || "NGN",
+    status: tx.status || "",
+    reference: tx.reference || "",
+    channel: tx.channel || tx.authorization?.channel || "",
+    cardType: tx.authorization?.card_type || "",
+    bank: tx.authorization?.bank || "",
+    countryCode: tx.authorization?.country_code || "",
+    customerEmail: tx.customer?.email || "",
+    customerName: [tx.customer?.first_name, tx.customer?.last_name].filter(Boolean).join(" "),
+    gatewayResponse: tx.gateway_response || "",
+    paidAt: tx.paid_at || tx.paidAt || null,
+    createdAt: tx.createdAt || tx.created_at || null,
+    metadata: tx.metadata && typeof tx.metadata === "object" ? tx.metadata : null,
+  };
+}
+
+function dateQuery({ from, to } = {}) {
+  return {
+    from: from || undefined,
+    to: to || undefined,
+  };
+}
+
+/* All-time collections (customer payments). Paystack paginates from the very
+   first transaction, so walking pages gives the complete history. */
+export async function getPaystackTransactions({ page = 1, perPage = 25, status, from, to } = {}) {
+  const empty = { configured: paystackConfigured, entries: [], meta: { total: 0, page, perPage, pageCount: 0 }, error: null };
+  if (!paystackConfigured) return { ...empty, error: "Paystack is not configured" };
+  try {
+    const body = await paystackGet("/transaction", {
+      perPage,
+      page,
+      status: status || undefined,
+      ...dateQuery({ from, to }),
+    });
+    return { ...empty, entries: (body.data || []).map(normalizeTransaction), meta: body.meta || empty.meta, fetchedAt: new Date().toISOString() };
+  } catch (error) {
+    return { ...empty, error: error.message || "Paystack transactions unavailable" };
+  }
+}
+
+/* All-time payouts (transfers) from the Paystack balance. */
+export async function getPaystackTransfers({ page = 1, perPage = 25, from, to } = {}) {
+  const empty = { configured: paystackConfigured, entries: [], meta: { total: 0, page, perPage, pageCount: 0 }, error: null };
+  if (!paystackConfigured) return { ...empty, error: "Paystack is not configured" };
+  try {
+    const body = await paystackGet("/transfer", { perPage, page, ...dateQuery({ from, to }) });
+    return { ...empty, entries: (body.data || []).map(normalizeTransfer), meta: body.meta || empty.meta, fetchedAt: new Date().toISOString() };
+  } catch (error) {
+    return { ...empty, error: error.message || "Paystack transfers unavailable" };
+  }
+}
+
+/* Walks every transfer page (bounded) for all-time payout accountability. */
+export async function getAllPaystackTransfers({ maxPages = 60 } = {}) {
+  if (!paystackConfigured) return { entries: [], complete: false, error: "Paystack is not configured" };
+  const entries = [];
+  try {
+    for (let page = 1; page <= maxPages; page += 1) {
+      const body = await paystackGet("/transfer", { perPage: 100, page });
+      const rows = body.data || [];
+      entries.push(...rows.map(normalizeTransfer));
+      const pageCount = Number(body.meta?.pageCount || 0);
+      if (!rows.length || (pageCount && page >= pageCount)) return { entries, complete: true, error: null };
+    }
+    return { entries, complete: false, error: `Stopped after ${maxPages * 100} transfers` };
+  } catch (error) {
+    return { entries, complete: false, error: error.message || "Paystack transfers unavailable" };
+  }
+}
+
+/* All-time collection totals straight from Paystack. */
+export async function getPaystackTransactionTotals({ from, to } = {}) {
+  if (!paystackConfigured) return null;
+  try {
+    const body = await paystackGet("/transaction/totals", dateQuery({ from, to }));
+    const data = body.data || {};
+    const ngnVolume = (data.total_volume_by_currency || []).find((row) => row.currency === "NGN");
+    const ngnPending = (data.pending_transfers_by_currency || []).find((row) => row.currency === "NGN");
+    return {
+      totalTransactions: Number(data.total_transactions || 0),
+      totalVolume: Number(ngnVolume?.amount ?? data.total_volume ?? 0) / 100,
+      pendingTransfers: Number(ngnPending?.amount ?? data.pending_transfers ?? 0) / 100,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /* Paystack balance ledger page used by the dedicated admin activity screen. */
-export async function getPaystackAccountActivity({ page = 1, perPage = 25 } = {}) {
+export async function getPaystackAccountActivity({ page = 1, perPage = 25, from, to } = {}) {
   const empty = {
     configured: paystackConfigured,
     entries: [],
@@ -158,7 +271,7 @@ export async function getPaystackAccountActivity({ page = 1, perPage = 25 } = {}
   if (!paystackConfigured) return { ...empty, error: "Paystack is not configured" };
 
   try {
-    const body = await paystackGet("/balance/ledger", { perPage, page });
+    const body = await paystackGet("/balance/ledger", { perPage, page, ...dateQuery({ from, to }) });
     return {
       ...empty,
       entries: normalizeLedgerEntries(body.data || []),
