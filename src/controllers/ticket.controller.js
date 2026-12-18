@@ -30,20 +30,23 @@ export const getGateStats = async (req, res) => {
     }
 
     const agg = await Ticket.aggregate([
-      { $match: { event: event._id } },
+      { $match: { event: event._id, voided: { $ne: true } } },
       {
         $group: {
           _id: null,
           ticketsSold: { $sum: { $ifNull: ["$quantity", 1] } },
           guestsExpected: { $sum: { $ifNull: ["$groupSize", 1] } },
           guestsAdmitted: { $sum: { $ifNull: ["$admittedCount", 0] } },
+          guestsInside: { $sum: { $ifNull: ["$insideCount", 0] } },
         },
       },
     ]);
 
-    const s = agg[0] || { ticketsSold: 0, guestsExpected: 0, guestsAdmitted: 0 };
+    const s = agg[0] || { ticketsSold: 0, guestsExpected: 0, guestsAdmitted: 0, guestsInside: 0 };
     return res.json({
       eventTitle: event.title,
+      allowReentry: Boolean(event.allowReentry),
+      guestsInside: s.guestsInside || 0,
       guestsExpected: s.guestsExpected,
       guestsAdmitted: s.guestsAdmitted,
       guestsRemaining: Math.max(0, s.guestsExpected - s.guestsAdmitted),
@@ -109,6 +112,112 @@ export const getPromoterStats = async (req, res) => {
   }
 };
 
+const GUEST_KIND_LABELS = {
+  PAID: "Paid",
+  INVITE: "Invited",
+  COMPLIMENTARY: "Complimentary",
+  PARTNER: "Partner",
+};
+
+/* Shared filter for the guest list screen and its CSV export.
+   ?kind=PAID|INVITED|INVITE|COMPLIMENTARY|PARTNER  ?status=admitted|not_admitted|inside
+   ?q=name/email/phone/reference  ?answer=key:value (e.g. meal:Lunch) */
+function guestFilter(eventId, query = {}) {
+  const filter = { event: eventId };
+  const kind = String(query.kind || "").toUpperCase();
+  if (kind === "PAID") filter.guestKind = { $in: ["PAID", null] };
+  else if (kind === "INVITED") filter.guestKind = { $in: ["INVITE", "COMPLIMENTARY", "PARTNER"] };
+  else if (["INVITE", "COMPLIMENTARY", "PARTNER"].includes(kind)) filter.guestKind = kind;
+
+  const status = String(query.status || "").toLowerCase();
+  if (status === "admitted") filter.admittedCount = { $gt: 0 };
+  else if (status === "not_admitted") filter.admittedCount = { $in: [0, null] };
+  else if (status === "inside") filter.insideCount = { $gt: 0 };
+  if (status !== "revoked") filter.voided = { $ne: true };
+  else filter.voided = true;
+
+  const q = String(query.q || "").trim().slice(0, 80);
+  if (q) {
+    const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    filter.$or = [{ guestName: rx }, { buyerEmail: rx }, { guestPhone: rx }, { paymentRef: rx }];
+  }
+  const answer = String(query.answer || "");
+  const sep = answer.indexOf(":");
+  if (sep > 0) {
+    filter.registrationAnswers = { $elemMatch: { key: answer.slice(0, sep), value: answer.slice(sep + 1) } };
+  }
+  return filter;
+}
+
+/* =====================================================
+   👥 GUEST LIST — paginated JSON + live summary
+   GET /api/tickets/guests/:eventId
+===================================================== */
+export const getGuestList = async (req, res) => {
+  try {
+    const event = await findEventByIdOrSlug(req.params.eventId);
+    if (!event || event.organizer.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ message: "Access denied" });
+    }
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const perPage = Math.min(100, Math.max(1, parseInt(req.query.perPage, 10) || 25));
+    const filter = guestFilter(event._id, req.query);
+
+    const [guests, total, kinds, answerStats] = await Promise.all([
+      Ticket.find(filter)
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * perPage)
+        .limit(perPage)
+        .select("guestKind guestName buyerEmail guestPhone ticketType registrationAnswers groupSize admittedCount insideCount reentryCount scanned scannedAt voided paymentRef createdAt movements")
+        .lean(),
+      Ticket.countDocuments(filter),
+      Ticket.aggregate([
+        { $match: { event: event._id, voided: { $ne: true } } },
+        {
+          $group: {
+            _id: { $ifNull: ["$guestKind", "PAID"] },
+            tickets: { $sum: 1 },
+            guests: { $sum: { $ifNull: ["$groupSize", 1] } },
+            admitted: { $sum: { $ifNull: ["$admittedCount", 0] } },
+            inside: { $sum: { $ifNull: ["$insideCount", 0] } },
+            reentries: { $sum: { $ifNull: ["$reentryCount", 0] } },
+          },
+        },
+      ]),
+      Ticket.aggregate([
+        { $match: { event: event._id, voided: { $ne: true } } },
+        { $unwind: "$registrationAnswers" },
+        { $group: { _id: { key: "$registrationAnswers.key", value: "$registrationAnswers.value" }, count: { $sum: 1 } } },
+      ]),
+    ]);
+
+    const byKind = Object.fromEntries(["PAID", "INVITE", "COMPLIMENTARY", "PARTNER"].map((k) => [k, { tickets: 0, guests: 0, admitted: 0, inside: 0, reentries: 0 }]));
+    for (const row of kinds) byKind[row._id] = { tickets: row.tickets, guests: row.guests, admitted: row.admitted, inside: row.inside, reentries: row.reentries };
+
+    /* Breakdown for multiple-choice questions (meal, arrival, grills…) */
+    const breakdowns = (event.registrationQuestions || [])
+      .filter((q) => q.type === "select")
+      .map((q) => ({
+        key: q.key,
+        label: q.label,
+        counts: q.options.map((option) => ({
+          option,
+          count: answerStats.find((s) => s._id.key === q.key && s._id.value === option)?.count || 0,
+        })),
+      }));
+
+    return res.json({
+      event: { id: event._id, title: event.title, allowReentry: Boolean(event.allowReentry), questions: event.registrationQuestions || [] },
+      guests: guests.map((g) => ({ ...g, guestKind: g.guestKind || "PAID", movements: (g.movements || []).slice(-5) })),
+      meta: { total, page, perPage, pageCount: Math.ceil(total / perPage) },
+      summary: { byKind, breakdowns },
+    });
+  } catch (err) {
+    console.error("GUEST LIST ERROR:", err);
+    return res.status(500).json({ message: "Unable to load guest list" });
+  }
+};
+
 /* =====================================================
    📋 GUEST LIST EXPORT — CSV download (organizer only)
 ===================================================== */
@@ -120,20 +229,38 @@ export const exportGuestList = async (req, res) => {
       return res.status(403).json({ message: "Access denied" });
     }
 
-    const tickets = await Ticket.find({ event: event._id }).sort({ createdAt: 1 });
+    const filter = guestFilter(event._id, req.query);
+    const tickets = await Ticket.find(filter).sort({ createdAt: 1 }).lean();
+    const questions = event.registrationQuestions || [];
 
-    const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    /* Leading = + - @ would run as a formula in Excel — neutralise it. */
+    const esc = (v) => {
+      let text = String(v ?? "");
+      if (/^[=+\-@]/.test(text)) text = `'${text}`;
+      return `"${text.replace(/"/g, '""')}"`;
+    };
+    const answerOf = (t, key) => (t.registrationAnswers || []).find((a) => a.key === key)?.value || "";
     const rows = [
-      ["Email", "Ticket Type", "Admits", "Admitted", "Status", "Reference", "Purchased"].join(","),
+      [
+        "Guest type", "Full name", "Email", "Phone", "Ticket Type",
+        ...questions.map((q) => q.label),
+        "Admits", "Admitted", "Inside now", "Re-entries", "Status", "Reference", "Registered",
+      ].map(esc).join(","),
       ...tickets.map((t) =>
         [
+          esc(GUEST_KIND_LABELS[t.guestKind || "PAID"]),
+          esc(t.guestName || ""),
           esc(t.buyerEmail),
+          esc(t.guestPhone || ""),
           esc(t.ticketType),
+          ...questions.map((q) => esc(answerOf(t, q.key))),
           t.groupSize || 1,
           t.admittedCount || 0,
-          t.scanned ? "USED" : "VALID",
+          t.insideCount || 0,
+          t.reentryCount || 0,
+          t.voided ? "REVOKED" : t.scanned ? "USED" : (t.admittedCount || 0) > 0 ? "PARTLY USED" : "VALID",
           esc(t.paymentRef),
-          esc(t.createdAt?.toISOString?.() || ""),
+          esc(t.createdAt ? new Date(t.createdAt).toISOString() : ""),
         ].join(","),
       ),
     ];
@@ -337,7 +464,9 @@ export const getTicketByReference = async (req, res) => {
       },
       ticket: {
         ticketType: ticket.ticketType,
-        qrImage: ticket.qrImage,
+        qrImage: ticket.voided ? null : ticket.qrImage,
+        voided: Boolean(ticket.voided),
+        guestName: ticket.guestName || "",
         buyerEmail: ticket.buyerEmail,
         groupSize: ticket.groupSize || 1,
         admittedCount: ticket.admittedCount || 0,
@@ -369,6 +498,9 @@ export async function performScan({
   source,
   deviceId,
   at,
+  /* "ENTRY" (default) or "EXIT" — exit scans only matter for events
+     that allow re-entry */
+  mode = "ENTRY",
 }) {
   if (!code || typeof code !== "string") {
     return {
@@ -480,11 +612,73 @@ export async function performScan({
     };
   }
 
+  /* ── Revoked invitations admit nobody ── */
+  if (found.voided) {
+    return {
+      admitted: false,
+      status: 410,
+      reason: "VOIDED",
+      message: "This ticket was revoked by the organizer — not valid for entry",
+    };
+  }
+
+  const groupSize = Math.max(1, found.groupSize || 1);
+  const allowReentry = Boolean(found.event?.allowReentry);
+  const guestInfo = (t) => ({
+    attendee: t.buyerEmail,
+    guestName: t.guestName || t.buyerEmail,
+    guestKind: t.guestKind || "PAID",
+    ticketType: t.ticketType,
+    answers: t.registrationAnswers || [],
+    admittedCount: t.admittedCount,
+    insideCount: t.insideCount || 0,
+    reentryCount: t.reentryCount || 0,
+    groupSize,
+    remaining: groupSize - (t.admittedCount || 0),
+  });
+
+  /* ── EXIT scan: a guest steps out (re-entry events only) ── */
+  if (mode === "EXIT") {
+    if (!allowReentry) {
+      return { admitted: false, status: 400, reason: "NO_REENTRY", message: "Re-entry is turned off for this event — exit scans are not needed" };
+    }
+    const exited = await Ticket.findOneAndUpdate(
+      { _id: found._id, insideCount: { $gt: 0 } },
+      {
+        $inc: { insideCount: -1 },
+        $push: { movements: { type: "EXIT", at: scanAt, source: scanSource, deviceId } },
+      },
+      { new: true },
+    );
+    if (!exited) {
+      return { admitted: false, status: 409, reason: "NOT_INSIDE", message: "No guest on this ticket is currently inside" };
+    }
+    return { admitted: true, exited: true, status: 200, reason: "EXITED", message: "Exit recorded — guest can re-enter with the same QR", ...guestInfo(exited) };
+  }
+
+  /* ── RE-ENTRY: someone on this ticket stepped out earlier ── */
+  if (allowReentry) {
+    const back = await Ticket.findOneAndUpdate(
+      {
+        _id: found._id,
+        $expr: { $lt: [{ $ifNull: ["$insideCount", 0] }, { $ifNull: ["$admittedCount", 0] }] },
+        "movements.0": { $exists: true },
+      },
+      {
+        $inc: { insideCount: 1, reentryCount: 1 },
+        $push: { movements: { type: "REENTRY", at: scanAt, source: scanSource, deviceId } },
+      },
+      { new: true },
+    );
+    if (back) {
+      return { admitted: true, reentry: true, status: 200, reason: "REENTRY", message: "Re-entry granted — welcome back", ...guestInfo(back) };
+    }
+  }
+
   /* ── Atomic group admission (prevents double-admit races AND replays) ──
      The extra "admits.clientScanId != scanId" guard makes a re-sent scan
      a no-op rather than a new admit; the existing scanned / $expr guards
      are preserved exactly. */
-  const groupSize = Math.max(1, found.groupSize || 1);
   const ticket = await Ticket.findOneAndUpdate(
     {
       _id: found._id,
@@ -493,7 +687,7 @@ export async function performScan({
       "admits.clientScanId": { $ne: scanId }, // replay of same scan → no-op
     },
     {
-      $inc: { admittedCount: 1 },
+      $inc: { admittedCount: 1, insideCount: 1 },
       $set: { scannedAt: scanAt },
       $push: {
         admits: {
@@ -541,15 +735,20 @@ export async function performScan({
         remaining: gs - existing.admittedCount,
       };
     }
+    const lastAdmit = existing?.scannedAt ? new Date(existing.scannedAt) : null;
     return {
       admitted: false,
       status: 409,
       reason: "USED",
       groupSize,
+      guestName: existing?.guestName || existing?.buyerEmail,
+      lastAdmittedAt: lastAdmit,
       message:
-        groupSize > 1
+        (groupSize > 1
           ? `Ticket fully used — all ${groupSize} guests already admitted`
-          : "Ticket already used",
+          : "Ticket already used") +
+        (lastAdmit ? ` (admitted ${lastAdmit.toLocaleTimeString("en-NG", { hour: "2-digit", minute: "2-digit", timeZone: "Africa/Lagos" })})` : "") +
+        (allowReentry ? ". Guests already inside — scan them in EXIT mode when they leave." : ""),
     };
   }
 
@@ -561,12 +760,7 @@ export async function performScan({
       groupSize > 1
         ? `Access granted — guest ${ticket.admittedCount} of ${groupSize}`
         : "Access granted",
-    attendee: ticket.buyerEmail,
-    guestName: ticket.guestName || ticket.buyerEmail,
-    ticketType: ticket.ticketType,
-    admittedCount: ticket.admittedCount,
-    groupSize,
-    remaining: groupSize - ticket.admittedCount,
+    ...guestInfo(ticket),
   };
 }
 
@@ -580,20 +774,29 @@ export const scanTicketController = async (req, res) => {
       clientScanId: req.body.clientScanId, // optional; generated if absent
       deviceId: req.body.deviceId,
       source: "online",
+      mode: req.body.mode === "EXIT" ? "EXIT" : "ENTRY",
     });
 
     if (!result.admitted) {
-      return res.status(result.status).json({ message: result.message });
+      return res.status(result.status).json({ message: result.message, reason: result.reason, guestName: result.guestName });
     }
 
     return res.json({
       message: result.message,
+      reason: result.reason,
       attendee:
         req.user?.role === "gate_staff"
           ? result.guestName || "Guest"
           : result.attendee,
+      guestName: result.guestName,
+      guestKind: result.guestKind,
+      answers: result.answers,
       ticketType: result.ticketType,
       admitted: result.admittedCount,
+      insideCount: result.insideCount,
+      reentryCount: result.reentryCount,
+      reentry: Boolean(result.reentry),
+      exited: Boolean(result.exited),
       groupSize: result.groupSize,
       remaining: result.remaining,
     });
@@ -811,7 +1014,8 @@ export const getGateManifest = async (req, res) => {
     const event = await loadOwnedEvent(req, res);
     if (!event) return;
 
-    const tickets = await Ticket.find({ event: event._id })
+    /* Revoked invitation tickets are left out so offline scanners reject them too */
+    const tickets = await Ticket.find({ event: event._id, voided: { $ne: true } })
       .select("paymentRef qrCode guestName buyerEmail ticketType groupSize admittedCount scanned")
       .lean();
 
