@@ -82,6 +82,14 @@ const paymentSchema = new mongoose.Schema(
        the WhatsApp bot — the QR is delivered to this chat on success */
     waPhone: { type: String, trim: true },
 
+    /* Registration details captured at checkout (copied onto the ticket) */
+    guestName: { type: String, trim: true },
+    guestPhone: { type: String, trim: true },
+    registrationAnswers: {
+      type: [{ _id: false, key: String, label: String, value: String }],
+      default: [],
+    },
+
     reference: {
       type: String,
       unique: true,
