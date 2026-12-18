@@ -7,6 +7,7 @@ import Ticket from "../models/Ticket.js";
 import Wallet from "../models/Wallet.js";
 import { sendEmail } from "../services/email.service.js";
 import { createNotification } from "../services/notification.service.js";
+import { escapeHtml } from "../utils/registration.js";
 /* Transport ONLY — the bot brain must never be imported here
    (it imports payment.controller, which imports this file) */
 import {
@@ -139,14 +140,27 @@ export async function emailTicketToGuest(reference) {
       (ticket.groupSize || 1) > 1
         ? `<p style="margin:4px 0;"><strong>Admits:</strong> ${ticket.groupSize} guests on one QR code</p>`
         : "";
+    const invited = ticket.guestKind && ticket.guestKind !== "PAID";
+    const heading = invited
+      ? `You're registered${ticket.guestName ? `, ${escapeHtml(ticket.guestName.split(" ")[0])}` : ""}! ✅`
+      : "Payment confirmed — you're going! ✅";
+    const guestLine = ticket.guestName
+      ? `<p style="margin:4px 0;"><strong>Guest:</strong> ${escapeHtml(ticket.guestName)}</p>`
+      : "";
+    /* Organizer's own message, plain text → safe HTML with line breaks */
+    const customMessage = String(ev.ticketEmailMessage || "").trim()
+      ? `<div style="background:#fff;padding:18px 20px;border-radius:12px;margin:20px 0;color:#1a1a1a;line-height:1.6;">${escapeHtml(ev.ticketEmailMessage).replace(/\n/g, "<br/>")}</div>`
+      : "";
 
     sendEmail({
       to: ticket.buyerEmail,
       subject: `Your Ticket for ${ev.title || "your event"} is Ready! 🎟️`,
       html: `
         <div style="font-family:sans-serif;max-width:600px;margin:auto;padding:30px;border:1px solid #eee;border-radius:16px;background:#fafafa;">
-          <h2 style="color:#1a1a1a;margin-top:0;">Payment confirmed — you're going! ✅</h2>
+          <h2 style="color:#1a1a1a;margin-top:0;">${heading}</h2>
+          ${customMessage}
           <div style="background:#fff;padding:20px;border-radius:12px;margin:20px 0;border-left:4px solid #E8C96A;">
+            ${guestLine}
             <p style="margin:4px 0;"><strong>Event:</strong> ${ev.title || "—"}</p>
             <p style="margin:4px 0;"><strong>Date:</strong> ${ev.date ? new Date(ev.date).toDateString() : "—"}</p>
             <p style="margin:4px 0;"><strong>Location:</strong> ${ev.location || "—"}</p>
