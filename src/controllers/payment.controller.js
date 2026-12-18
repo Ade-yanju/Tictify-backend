@@ -10,6 +10,7 @@ import { salesCloseAt } from "./event.controller.js";
 import { findEventByIdOrSlug } from "../utils/resolveEvent.js";
 import { resolveDiscount } from "./discount.controller.js";
 import { emailTicketToGuest } from "./webhook.controller.js";
+import { validateAnswers, normalizePhone } from "../utils/registration.js";
 import {
   whatsappConfigured,
   deliverTicketToWhatsApp,
@@ -160,6 +161,12 @@ export async function createPaymentSession({
   discountCode: rawDiscountCode,
   waPhone: rawWaPhone,
   coHostToken,
+  /* Registration details (optional unless the event asks for them) */
+  phone: rawPhone,
+  answers: rawAnswers,
+  /* The web checkout shows the questions, so it enforces them; other
+     callers (WhatsApp bot) only store whatever they collected. */
+  requireRegistration = false,
   /* "link" (default, Paystack checkout URL — the web always uses this)
      or "transfer" (dedicated bank account via the Charge API, used by
      the WhatsApp bot so guests can pay without leaving the chat) */
@@ -256,6 +263,37 @@ export async function createPaymentSession({
       };
     }
 
+    /* 6️⃣ REGISTRATION DETAILS — the event's own questions plus phone */
+    const guestName = String(name).trim().slice(0, 120);
+    const guestPhone = normalizePhone(rawPhone || rawWaPhone);
+    const questions = (event.registrationQuestions || []).map((q) => ({
+      key: q.key,
+      label: q.label,
+      type: q.type,
+      options: q.options || [],
+      required: requireRegistration && q.required,
+    }));
+    if (requireRegistration && event.registrationQuestions?.length && !guestPhone) {
+      return { ok: false, status: 400, message: "Enter an active phone/WhatsApp number" };
+    }
+    const checked = validateAnswers(questions, rawAnswers);
+    if (checked.error) return { ok: false, status: 400, message: checked.error };
+    const registrationAnswers = checked.answers;
+
+    /* 7️⃣ DUPLICATE REGISTRATION GUARD (opt-in per event) */
+    if (event.oneTicketPerEmail) {
+      const normalized = String(email).trim().toLowerCase();
+      const emailMatch = new RegExp(`^${normalized.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+      const already = await Ticket.exists({ event: event._id, buyerEmail: emailMatch, voided: { $ne: true } });
+      if (already) {
+        return {
+          ok: false,
+          status: 409,
+          message: "This email is already registered for this event. Use “My tickets” to get your ticket again.",
+        };
+      }
+    }
+
     const ticketPrice = effectivePrice(ticketConfig);
     const reference = `TICTIFY-${crypto.randomBytes(10).toString("hex")}`;
 
@@ -308,6 +346,9 @@ export async function createPaymentSession({
         promoter,
         quantity: qty,
         waPhone,
+        guestName,
+        guestPhone,
+        registrationAnswers,
         status: "SUCCESS",
         provider: "FREE",
       });
@@ -380,6 +421,9 @@ export async function createPaymentSession({
       discountCode,
       discountAmount,
       waPhone,
+      guestName,
+      guestPhone,
+      registrationAnswers,
       status: "PENDING",
       provider: "PAYSTACK",
     });
@@ -533,6 +577,9 @@ export const initiatePayment = async (req, res) => {
     discountCode: req.body.discountCode,
     waPhone: req.body.waPhone,
     coHostToken: req.body.coHostToken,
+    phone: req.body.phone,
+    answers: req.body.answers,
+    requireRegistration: true,
     /* Default "link" — callers that don't ask for transfer are unaffected */
     payMethod: req.body.payMethod === "transfer" ? "transfer" : "link",
   });
