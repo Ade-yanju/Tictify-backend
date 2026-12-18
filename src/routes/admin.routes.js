@@ -5,7 +5,15 @@ import { adminOnly } from "../middlewares/admin.middleware.js";
 import { adminDashboard } from "../controllers/admin.dashboard.controller.js";
 import { adminAnalytics, adminFinance, adminReconcilePending } from "../controllers/admin.analytics.controller.js";
 import { adminDailyReport } from "../controllers/admin.dailyReport.controller.js";
-import { adminPaystackActivity } from "../controllers/admin.paystack.controller.js";
+import { adminPaystackActivity, adminPaystackSummary } from "../controllers/admin.paystack.controller.js";
+import {
+  adminListAds,
+  adminCreateAd,
+  adminUpdateAd,
+  adminDeleteAd,
+  adminUploadAdImage,
+  adUploadMiddleware,
+} from "../controllers/ad.controller.js";
 import {
   getAdminOrganizers,
   getAdminEvents,
@@ -35,6 +43,14 @@ router.get("/analytics", authenticate, adminOnly, adminAnalytics);
 router.get("/finance", authenticate, adminOnly, adminFinance);
 router.get("/daily-report", authenticate, adminOnly, adminDailyReport);
 router.get("/paystack-activity", authenticate, adminOnly, adminPaystackActivity);
+router.get("/paystack-activity/summary", authenticate, adminOnly, adminPaystackSummary);
+
+/* ================= ADS (pop-up adverts) ================= */
+router.get("/ads", authenticate, adminOnly, adminListAds);
+router.post("/ads", authenticate, adminOnly, adminCreateAd);
+router.post("/ads/upload", authenticate, adminOnly, adUploadMiddleware, adminUploadAdImage);
+router.patch("/ads/:id", authenticate, adminOnly, adminUpdateAd);
+router.delete("/ads/:id", authenticate, adminOnly, adminDeleteAd);
 router.post("/reconcile-pending", authenticate, adminOnly, adminReconcilePending);
 
 /* ================= ORGANIZERS ================= */
