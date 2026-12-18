@@ -4,6 +4,7 @@ import Payment from "../models/Payment.js";
 import { computeAvailability } from "../utils/availability.js";
 import { buildEventSlug, findEventByIdOrSlug } from "../utils/resolveEvent.js";
 import { reconcileEventSold } from "../services/soldReconcile.service.js";
+import { sanitizeQuestions } from "../utils/registration.js";
 
 /* =====================================================
    SALES WINDOW — the single source of truth for "can
@@ -36,6 +37,43 @@ function validateSalesEndAt(salesEndAt, endDate, now = new Date()) {
   }
   return null;
 }
+
+/* Guest-registration & guest-management settings shared by create and
+   update. Only keys present in the body are touched. Returns an error
+   message, or null when everything applied. */
+function applyGuestSettings(target, body = {}) {
+  const has = (key) => Object.prototype.hasOwnProperty.call(body, key);
+  if (has("registrationQuestions")) {
+    const { questions, error } = sanitizeQuestions(body.registrationQuestions);
+    if (error) return error;
+    target.registrationQuestions = questions;
+  }
+  if (has("ticketEmailMessage")) {
+    target.ticketEmailMessage = String(body.ticketEmailMessage || "").trim().slice(0, 2000);
+  }
+  if (has("allowReentry")) target.allowReentry = Boolean(body.allowReentry);
+  if (has("oneTicketPerEmail")) target.oneTicketPerEmail = Boolean(body.oneTicketPerEmail);
+  if (has("inviteAllocations") && body.inviteAllocations && typeof body.inviteAllocations === "object") {
+    const current = target.inviteAllocations || {};
+    const next = {
+      invite: Number(current.invite) || 0,
+      complimentary: Number(current.complimentary) || 0,
+      partner: Number(current.partner) || 0,
+    };
+    for (const key of ["invite", "complimentary", "partner"]) {
+      if (body.inviteAllocations[key] != null) {
+        const n = parseInt(body.inviteAllocations[key], 10);
+        if (!Number.isInteger(n) || n < 0 || n > 100000) return "Allocations must be whole numbers (0 = no limit)";
+        next[key] = n;
+      }
+    }
+    target.inviteAllocations = next;
+  }
+  return null;
+}
+
+/* Fields that must never reach public event pages. */
+const PRIVATE_EVENT_FIELDS = ["inviteAllocations", "ticketEmailMessage"];
 
 /* ================= CREATE EVENT ================= */
 
@@ -111,6 +149,10 @@ export const createEvent = async (req, res) => {
        document once — no save-then-patch-then-save round trip. */
     const _id = new mongoose.Types.ObjectId();
 
+    const guestSettings = {};
+    const guestSettingsError = applyGuestSettings(guestSettings, req.body);
+    if (guestSettingsError) return res.status(400).json({ message: guestSettingsError });
+
     if (!Array.isArray(ticketTypes) || ticketTypes.length === 0) {
       return res.status(400).json({ message: "At least one ticket type is required" });
     }
@@ -153,6 +195,7 @@ export const createEvent = async (req, res) => {
       installmentsEnabled: allowInstallments,
       installmentMinimumPercent: minimumPercent,
       installmentDueAt: installmentDeadline,
+      ...guestSettings,
     });
 
     // 🔔 New LIVE event → push alert to subscribed guests (fire-and-forget)
@@ -271,7 +314,9 @@ export const getPublicEvents = async (_, res) => {
     res.json(
       availableEvents.map((event) => {
         const a = computeAvailability(event);
-        return { ...event.toObject(), coHosts: undefined, sold: a.totalSold, reserved: a.totalReserved, remaining: a.remaining };
+        const publicEvent = event.toObject();
+        for (const field of PRIVATE_EVENT_FIELDS) delete publicEvent[field];
+        return { ...publicEvent, coHosts: undefined, sold: a.totalSold, reserved: a.totalReserved, remaining: a.remaining };
       }),
     );
   } catch (err) {
@@ -303,8 +348,11 @@ export const getEventById = async (req, res) => {
     const availability = computeAvailability(event);
     const closeAt = salesCloseAt(event);
 
+    const publicEvent = event.toObject();
+    for (const field of PRIVATE_EVENT_FIELDS) delete publicEvent[field];
+
     res.json({
-      ...event.toObject(),
+      ...publicEvent,
       coHosts: undefined,
       isSoldOut: availability.soldOut,
       /* Matches createPaymentSession's guard exactly — the page never
@@ -568,6 +616,8 @@ export const updateEvent = async (req, res) => {
       event.slug = buildEventSlug(event.title, event._id);
     }
     if (b.category) event.category = b.category;
+    const guestSettingsError = applyGuestSettings(event, b);
+    if (guestSettingsError) return res.status(400).json({ message: guestSettingsError });
     if (b.bannerFit) event.bannerFit = b.bannerFit === "contain" ? "contain" : "cover";
     if (b.affiliatesEnabled != null) event.affiliatesEnabled = Boolean(b.affiliatesEnabled);
     if (b.affiliatePercent != null) {
