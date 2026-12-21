@@ -3,6 +3,9 @@ import bcrypt from "bcryptjs";
 import Ambassador from "../models/Ambassador.js";
 import User from "../models/User.js";
 import Payment from "../models/Payment.js";
+import Event from "../models/Event.js";
+import WalletTransaction from "../models/WalletTransaction.js";
+import { readPage, paginate } from "../utils/pagination.js";
 import { sendEmail } from "../services/email.service.js";
 
 const FRONTEND = process.env.FRONTEND_URL || "https://www.tictify.ng";
@@ -278,6 +281,64 @@ export const ambassadorDashboard = async (req, res) => {
   } catch (err) {
     console.error("AMBASSADOR DASHBOARD ERROR:", err);
     return res.status(500).json({ message: "Failed to load dashboard" });
+  }
+};
+
+/* =====================================================
+   AMBASSADOR: commission history (paginated)
+===================================================== */
+export const ambassadorEarnings = async (req, res) => {
+  try {
+    const result = await paginate(
+      WalletTransaction,
+      { organizer: req.user._id },
+      readPage(req.query),
+      {
+        select: "type amount description createdAt",
+        map: (t) => ({ id: t._id, type: t.type, amount: t.amount, description: t.description || "", createdAt: t.createdAt }),
+      },
+    );
+    return res.json(result);
+  } catch (err) {
+    console.error("AMBASSADOR EARNINGS ERROR:", err);
+    return res.status(500).json({ message: "Failed to load earnings" });
+  }
+};
+
+/* =====================================================
+   AMBASSADOR: organizers they onboarded (paginated).
+   Name, join date and event count only — no contact details.
+===================================================== */
+export const ambassadorOrganizers = async (req, res) => {
+  try {
+    const profile = await Ambassador.findOne({ user: req.user._id }).select("inviteCode status");
+    if (!profile || profile.status !== "APPROVED") {
+      return res.status(404).json({ message: "Ambassador profile not found" });
+    }
+    const result = await paginate(
+      User,
+      { referredBy: profile.inviteCode, role: "organizer" },
+      readPage(req.query),
+      { select: "name createdAt" },
+    );
+    const ids = result.entries.map((u) => u._id);
+    const counts = ids.length
+      ? await Event.aggregate([
+          { $match: { organizer: { $in: ids } } },
+          { $group: { _id: "$organizer", events: { $sum: 1 } } },
+        ])
+      : [];
+    const byId = new Map(counts.map((c) => [String(c._id), c.events]));
+    result.entries = result.entries.map((u) => ({
+      id: u._id,
+      name: u.name || "Organizer",
+      joinedAt: u.createdAt,
+      events: byId.get(String(u._id)) || 0,
+    }));
+    return res.json(result);
+  } catch (err) {
+    console.error("AMBASSADOR ORGANIZERS ERROR:", err);
+    return res.status(500).json({ message: "Failed to load organizers" });
   }
 };
 

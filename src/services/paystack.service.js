@@ -185,10 +185,20 @@ function normalizeTransaction(tx = {}) {
   };
 }
 
+/* "All time" must be explicit. Without a from date some Paystack list
+   endpoints only return a recent window, so every history call is pinned
+   to the account's inception (override with PAYSTACK_HISTORY_FROM, e.g.
+   2023-04-01) and runs up to "now" unless the admin picks a range. */
+export const PAYSTACK_HISTORY_FROM = (() => {
+  const raw = process.env.PAYSTACK_HISTORY_FROM;
+  const d = raw ? new Date(raw) : null;
+  return d && !Number.isNaN(d.getTime()) ? d.toISOString() : "2015-01-01T00:00:00.000Z";
+})();
+
 function dateQuery({ from, to } = {}) {
   return {
-    from: from || undefined,
-    to: to || undefined,
+    from: from || PAYSTACK_HISTORY_FROM,
+    to: to || new Date().toISOString(),
   };
 }
 
@@ -223,12 +233,12 @@ export async function getPaystackTransfers({ page = 1, perPage = 25, from, to } 
 }
 
 /* Walks every transfer page (bounded) for all-time payout accountability. */
-export async function getAllPaystackTransfers({ maxPages = 60 } = {}) {
+export async function getAllPaystackTransfers({ maxPages = 1000 } = {}) {
   if (!paystackConfigured) return { entries: [], complete: false, error: "Paystack is not configured" };
   const entries = [];
   try {
     for (let page = 1; page <= maxPages; page += 1) {
-      const body = await paystackGet("/transfer", { perPage: 100, page });
+      const body = await paystackGet("/transfer", { perPage: 100, page, ...dateQuery() });
       const rows = body.data || [];
       entries.push(...rows.map(normalizeTransfer));
       const pageCount = Number(body.meta?.pageCount || 0);

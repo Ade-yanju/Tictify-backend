@@ -7,6 +7,7 @@ import {
   getPaystackTransfers,
   getAllPaystackTransfers,
   getPaystackTransactionTotals,
+  PAYSTACK_HISTORY_FROM,
 } from "../services/paystack.service.js";
 
 /* Any Paystack payout that cannot be matched to a Tictify organizer
@@ -155,7 +156,7 @@ export const adminPaystackActivity = async (req, res) => {
     if (view === "transactions") {
       const [result, availableBalance] = await Promise.all([getPaystackTransactions(query), getAvailableBalance()]);
       if (result.error && !result.entries.length) return providerFailure(res, result);
-      return res.json({ view, configured: result.configured, availableBalance, entries: result.entries, meta: result.meta, fetchedAt: result.fetchedAt, warning: result.error || null });
+      return res.json({ view, configured: result.configured, availableBalance, entries: result.entries, meta: result.meta, fetchedAt: result.fetchedAt, historyFrom: query.from || PAYSTACK_HISTORY_FROM, warning: result.error || null });
     }
 
     if (view === "transfers") {
@@ -169,7 +170,7 @@ export const adminPaystackActivity = async (req, res) => {
         ...transfer,
         ...attributeTransfer([transfer.id, transfer.reference, transfer.transferCode], byReference),
       }));
-      return res.json({ view, configured: result.configured, availableBalance, entries, meta: result.meta, fetchedAt: result.fetchedAt, warning: result.error || null, unlinkedOwner: UNLINKED_TRANSFER_OWNER });
+      return res.json({ view, configured: result.configured, availableBalance, entries, meta: result.meta, fetchedAt: result.fetchedAt, historyFrom: query.from || PAYSTACK_HISTORY_FROM, warning: result.error || null, unlinkedOwner: UNLINKED_TRANSFER_OWNER });
     }
 
     const [activity, availableBalance, byReference] = await Promise.all([
@@ -206,6 +207,7 @@ export const adminPaystackActivity = async (req, res) => {
       entries,
       meta: activity.meta,
       fetchedAt: activity.fetchedAt,
+      historyFrom: query.from || PAYSTACK_HISTORY_FROM,
       warning: activity.error || null,
       unlinkedOwner: UNLINKED_TRANSFER_OWNER,
     });
@@ -256,6 +258,7 @@ export const adminPaystackSummary = async (req, res) => {
 
     const data = {
       generatedAt: new Date().toISOString(),
+      historyFrom: PAYSTACK_HISTORY_FROM,
       availableBalance,
       collections: totals,
       transfers: {

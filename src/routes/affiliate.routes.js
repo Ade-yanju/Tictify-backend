@@ -8,8 +8,10 @@ import Event from "../models/Event.js";
 import Payment from "../models/Payment.js";
 import Wallet from "../models/Wallet.js";
 import User from "../models/User.js";
+import WalletTransaction from "../models/WalletTransaction.js";
 import AffiliateSignup from "../models/AffiliateSignup.js";
 import { sendEmail } from "../services/email.service.js";
+import { readPage, paginate } from "../utils/pagination.js";
 
 const router = express.Router();
 
@@ -246,7 +248,7 @@ router.get("/events", authenticate, canUseAffiliateDashboard, async (req, res) =
     })
       .select("title slug banner bannerFit date location city category affiliatePercent ticketTypes")
       .sort("date")
-      .limit(100)
+      .limit(1000) // the dashboard paginates this list
       .lean();
 
     res.json(
@@ -267,6 +269,26 @@ router.get("/events", authenticate, canUseAffiliateDashboard, async (req, res) =
   } catch (err) {
     console.error("AFFILIATE EVENTS ERROR:", err);
     res.status(500).json({ message: "Failed to load events" });
+  }
+});
+
+/* Affiliate earnings history — every commission credit and payout
+   debit on their wallet, newest first, one page at a time. */
+router.get("/earnings", authenticate, canUseAffiliateDashboard, async (req, res) => {
+  try {
+    const result = await paginate(
+      WalletTransaction,
+      { organizer: req.user._id },
+      readPage(req.query),
+      {
+        select: "type amount description createdAt",
+        map: (t) => ({ id: t._id, type: t.type, amount: t.amount, description: t.description || "", createdAt: t.createdAt }),
+      },
+    );
+    res.json(result);
+  } catch (err) {
+    console.error("AFFILIATE EARNINGS ERROR:", err);
+    res.status(500).json({ message: "Failed to load earnings" });
   }
 });
 

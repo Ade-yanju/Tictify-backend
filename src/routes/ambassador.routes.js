@@ -6,6 +6,8 @@ import {
   adminApproveAmbassador,
   adminRejectAmbassador,
   ambassadorDashboard,
+  ambassadorEarnings,
+  ambassadorOrganizers,
   adminAmbassadorLeaderboard,
   adminRevokeAmbassador,
   adminReinstateAmbassador,
@@ -28,6 +30,8 @@ router.post("/apply", applyLimiter, applyAmbassador);
 
 /* ── AMBASSADOR: their dashboard (invite code + stats) ── */
 router.get("/me", authenticate, authorize("ambassador"), ambassadorDashboard);
+router.get("/me/earnings", authenticate, authorize("ambassador"), ambassadorEarnings);
+router.get("/me/organizers", authenticate, authorize("ambassador"), ambassadorOrganizers);
 
 /* ── ADMIN: review pipeline ── */
 router.get("/", authenticate, authorize("admin"), adminListAmbassadors);
