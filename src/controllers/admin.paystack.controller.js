@@ -2,11 +2,13 @@ import Withdrawal from "../models/Withdrawal.js";
 import {
   getPaystackAccountActivity,
   getAvailableBalance,
-  getPaystackTransfer,
+  getPaystackTransfersByIds,
   getPaystackTransactions,
   getPaystackTransfers,
   getAllPaystackTransfers,
   getPaystackTransactionTotals,
+  koboToNaira,
+  toKobo,
   PAYSTACK_HISTORY_FROM,
 } from "../services/paystack.service.js";
 
@@ -23,10 +25,12 @@ function positiveInt(value, fallback, maximum) {
     : fallback;
 }
 
-/* Accept YYYY-MM-DD only; Paystack takes ISO date strings. */
-function isoDate(value, endOfDay = false) {
+/* Accept YYYY-MM-DD only. The admin picks Lagos calendar days (UTC+1, no
+   daylight saving), so a day runs 00:00–23:59:59.999 Lagos time. */
+export function isoDate(value, endOfDay = false) {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(String(value))) return undefined;
-  return endOfDay ? `${value}T23:59:59.999Z` : `${value}T00:00:00.000Z`;
+  const stamp = new Date(`${value}T${endOfDay ? "23:59:59.999" : "00:00:00.000"}+01:00`);
+  return Number.isNaN(stamp.getTime()) ? undefined : stamp.toISOString();
 }
 
 function withdrawalReferenceSet(withdrawal) {
@@ -63,13 +67,11 @@ function withdrawalSummary(withdrawal) {
   };
 }
 
+/* Every withdrawal is indexed, not only those with a stored reference: a
+   payout is always sent as wd_<withdrawalId>, so even an attempt whose
+   reference was never saved back still matches its withdrawal. */
 async function loadLinkedWithdrawals() {
-  const withdrawals = await Withdrawal.find({
-    $or: [
-      { paystackReference: { $exists: true, $ne: "" } },
-      { paystackTransferCode: { $exists: true, $ne: "" } },
-    ],
-  })
+  const withdrawals = await Withdrawal.find({})
     .select("organizer amount netAmount transferFee status createdAt bankDetails paystackReference paystackTransferCode")
     .populate("organizer", "name email")
     .lean();
@@ -81,10 +83,20 @@ async function loadLinkedWithdrawals() {
   return byReference;
 }
 
-function matchWithdrawal(references, byReference) {
-  for (const reference of references.filter(Boolean).map(String)) {
-    const match = byReference.get(reference);
-    if (match) return match;
+/* A retried payout is sent as wd_<withdrawalId>_<suffix>; its base is the
+   withdrawal's own reference. */
+function referenceCandidates(reference) {
+  const text = String(reference);
+  const base = text.match(/^(wd_[a-f0-9]{24})_/i);
+  return base ? [text, base[1]] : [text];
+}
+
+export function matchWithdrawal(references, byReference) {
+  for (const reference of references.filter((r) => r != null && r !== "")) {
+    for (const candidate of referenceCandidates(reference)) {
+      const match = byReference.get(candidate);
+      if (match) return match;
+    }
   }
   return null;
 }
@@ -94,6 +106,16 @@ const NELSON_ATTRIBUTION = () => ({
   originLabel: UNLINKED_TRANSFER_OWNER,
   tag: UNLINKED_TAG,
   initiatedFrom: `${UNLINKED_TRANSFER_OWNER} · ${UNLINKED_TAG.toLowerCase()}`,
+  withdrawal: null,
+});
+
+/* Paystack did not return the transfer's details (timeout / rate limit),
+   so its reference is unknown. Saying "not linked" here would be a guess. */
+const UNVERIFIED_ATTRIBUTION = () => ({
+  origin: "UNVERIFIED",
+  originLabel: "Couldn't verify",
+  tag: "Paystack didn't return this transfer's details — refresh to retry",
+  initiatedFrom: "Unknown",
   withdrawal: null,
 });
 
@@ -114,10 +136,9 @@ function attributeTransfer(references, byReference) {
 function attributeLedger(entry, transfer, byReference) {
   const isTransfer = String(entry.source).toLowerCase() === "transfer";
   if (isTransfer) {
-    return attributeTransfer(
-      [entry.sourceId, transfer?.id, transfer?.reference, transfer?.transfer_code],
-      byReference,
-    );
+    const references = [entry.sourceId, transfer?.id, transfer?.reference, transfer?.transfer_code];
+    if (!transfer && !matchWithdrawal(references, byReference)) return UNVERIFIED_ATTRIBUTION();
+    return attributeTransfer(references, byReference);
   }
   return {
     origin: "PAYSTACK_ACTIVITY",
@@ -180,13 +201,10 @@ export const adminPaystackActivity = async (req, res) => {
     ]);
     if (activity.error && !activity.entries.length) return providerFailure(res, activity);
 
-    const transferEntries = activity.entries.filter(
-      (entry) => String(entry.source).toLowerCase() === "transfer" && entry.sourceId,
-    );
-    const transferDetails = await Promise.all(
-      transferEntries.map(async (entry) => [String(entry.sourceId), await getPaystackTransfer(entry.sourceId)]),
-    );
-    const transfersByLedgerId = new Map(transferDetails);
+    const transferIds = activity.entries
+      .filter((entry) => String(entry.source).toLowerCase() === "transfer" && entry.sourceId)
+      .map((entry) => entry.sourceId);
+    const transfersByLedgerId = await getPaystackTransfersByIds(transferIds);
 
     const entries = activity.entries.map((entry) => {
       const transfer = transfersByLedgerId.get(String(entry.sourceId)) || null;
@@ -199,6 +217,7 @@ export const adminPaystackActivity = async (req, res) => {
         ...attributeLedger(entry, transfer, byReference),
       };
     });
+    const unverified = entries.filter((entry) => entry.origin === "UNVERIFIED").length;
 
     return res.json({
       view,
@@ -208,7 +227,8 @@ export const adminPaystackActivity = async (req, res) => {
       meta: activity.meta,
       fetchedAt: activity.fetchedAt,
       historyFrom: query.from || PAYSTACK_HISTORY_FROM,
-      warning: activity.error || null,
+      warning: activity.error
+        || (unverified ? `${unverified} transfer${unverified > 1 ? "s" : ""} on this page couldn't be verified with Paystack. Refresh to retry.` : null),
       unlinkedOwner: UNLINKED_TRANSFER_OWNER,
     });
   } catch (error) {
@@ -216,6 +236,67 @@ export const adminPaystackActivity = async (req, res) => {
     return res.status(500).json({ message: "Unable to load Paystack account activity" });
   }
 };
+
+/* All-time payout totals, NGN only, summed as integer kobo.
+   "Paid" counts only transfers Paystack marked success; failed/reversed
+   transfers moved no money and are reported apart, as are pending ones. */
+export function summarizeTransfers(transfers, byReference) {
+  const bucket = () => ({
+    count: 0, amountKobo: 0,
+    successCount: 0, successKobo: 0, feesKobo: 0,
+    pendingCount: 0, pendingKobo: 0,
+    failedCount: 0, failedKobo: 0,
+  });
+  const organizer = bucket();
+  const unlinked = bucket();
+  const byStatusKobo = {};
+  let otherCurrency = 0;
+
+  for (const transfer of transfers) {
+    if (transfer.currency && transfer.currency !== "NGN") { otherCurrency += 1; continue; }
+    const linked = matchWithdrawal([transfer.id, transfer.reference, transfer.transferCode], byReference);
+    const target = linked ? organizer : unlinked;
+    const amountKobo = toKobo(transfer.amountKobo ?? Math.round(Number(transfer.amount || 0) * 100));
+    const feeKobo = toKobo(transfer.feeKobo ?? Math.round(Number(transfer.fee || 0) * 100));
+    const status = String(transfer.status || "unknown").toLowerCase();
+
+    target.count += 1;
+    target.amountKobo += amountKobo;
+    if (status === "success") {
+      target.successCount += 1;
+      target.successKobo += amountKobo;
+      target.feesKobo += feeKobo;
+    } else if (status === "failed" || status === "reversed" || status === "rejected" || status === "abandoned") {
+      target.failedCount += 1;
+      target.failedKobo += amountKobo;
+    } else {
+      target.pendingCount += 1;
+      target.pendingKobo += amountKobo;
+    }
+    if (!linked) byStatusKobo[status] = (byStatusKobo[status] || 0) + amountKobo;
+  }
+
+  const toNaira = (b) => ({
+    count: b.count,
+    amount: koboToNaira(b.amountKobo),            // every attempt, any status
+    successCount: b.successCount,
+    successAmount: koboToNaira(b.successKobo),    // money that actually left
+    fees: koboToNaira(b.feesKobo),                // fees on successful transfers
+    pendingCount: b.pendingCount,
+    pendingAmount: koboToNaira(b.pendingKobo),
+    failedCount: b.failedCount,
+    failedAmount: koboToNaira(b.failedKobo),
+  });
+  return {
+    organizerWithdrawals: toNaira(organizer),
+    unlinked: {
+      ...toNaira(unlinked),
+      byStatus: Object.fromEntries(Object.entries(byStatusKobo).map(([k, v]) => [k, koboToNaira(v)])),
+    },
+    totalPaidOut: koboToNaira(organizer.successKobo + unlinked.successKobo),
+    otherCurrency,
+  };
+}
 
 /* GET /api/admin/paystack-activity/summary — all-time accountability.
    Walks every Paystack transfer, splits payouts into organizer withdrawals
@@ -238,23 +319,7 @@ export const adminPaystackSummary = async (req, res) => {
       loadLinkedWithdrawals(),
     ]);
 
-    const bucket = () => ({ count: 0, amount: 0, fees: 0, successCount: 0, successAmount: 0 });
-    const organizer = bucket();
-    const nelson = bucket();
-    const nelsonByStatus = {};
-
-    for (const transfer of allTransfers.entries) {
-      const linked = matchWithdrawal([transfer.id, transfer.reference, transfer.transferCode], byReference);
-      const target = linked ? organizer : nelson;
-      target.count += 1;
-      target.amount += transfer.amount;
-      target.fees += transfer.fee;
-      if (transfer.status === "success") {
-        target.successCount += 1;
-        target.successAmount += transfer.amount;
-      }
-      if (!linked) nelsonByStatus[transfer.status || "unknown"] = (nelsonByStatus[transfer.status || "unknown"] || 0) + transfer.amount;
-    }
+    const split = summarizeTransfers(allTransfers.entries, byReference);
 
     const data = {
       generatedAt: new Date().toISOString(),
@@ -264,12 +329,16 @@ export const adminPaystackSummary = async (req, res) => {
       transfers: {
         total: allTransfers.entries.length,
         complete: allTransfers.complete,
-        warning: allTransfers.error,
-        organizerWithdrawals: organizer,
-        unlinked: { owner: UNLINKED_TRANSFER_OWNER, tag: UNLINKED_TAG, ...nelson, byStatus: nelsonByStatus },
+        warning: allTransfers.error
+          || (allTransfers.complete ? null : "Not every transfer page loaded, so these totals may be incomplete."),
+        totalPaidOut: split.totalPaidOut,
+        otherCurrency: split.otherCurrency,
+        organizerWithdrawals: split.organizerWithdrawals,
+        unlinked: { owner: UNLINKED_TRANSFER_OWNER, tag: UNLINKED_TAG, ...split.unlinked },
       },
     };
-    summaryCache = { at: Date.now(), data };
+    // Never cache a partial walk: the next visit should try again.
+    if (allTransfers.complete) summaryCache = { at: Date.now(), data };
     return res.json({ ...data, cached: false });
   } catch (error) {
     console.error("ADMIN PAYSTACK SUMMARY ERROR:", error);

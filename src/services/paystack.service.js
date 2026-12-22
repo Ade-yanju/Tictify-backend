@@ -47,6 +47,14 @@ async function paystackGet(path, query = {}) {
   }
 }
 
+/* Paystack money is integer kobo. Keep the kobo integer for every sum and
+   only divide by 100 for display, so totals never pick up float drift. */
+export function toKobo(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.round(n) : 0;
+}
+export const koboToNaira = (kobo) => toKobo(kobo) / 100;
+
 function paystackError(message, category = "TRANSIENT") {
   const error = new Error(message || "Paystack request failed");
   error.category = category;
@@ -58,8 +66,10 @@ function normalizeLedgerEntries(entries = []) {
     .filter((entry) => !entry.currency || entry.currency === "NGN")
     .map((entry) => ({
       id: entry.id,
-      difference: Number(entry.difference || 0) / 100,
-      balance: Number(entry.balance || 0) / 100,
+      differenceKobo: toKobo(entry.difference),
+      balanceKobo: toKobo(entry.balance),
+      difference: koboToNaira(entry.difference),
+      balance: koboToNaira(entry.balance),
       currency: entry.currency || "NGN",
       reason: entry.reason || "",
       source: entry.model_responsible || "Paystack",
@@ -111,7 +121,7 @@ export async function getAvailableBalance() {
   try {
     const body = await paystackGet("/balance");
     const ngn = (body.data || []).find((b) => b.currency === "NGN");
-    return ngn ? ngn.balance / 100 : null;
+    return ngn ? koboToNaira(ngn.balance) : null;
   } catch {
     return null;
   }
@@ -149,8 +159,10 @@ function normalizeTransfer(transfer = {}) {
   const details = transfer.recipient?.details || {};
   return {
     id: transfer.id,
-    amount: Number(transfer.amount || 0) / 100,
-    fee: Number(transfer.fee_charged ?? transfer.fees ?? 0) / 100,
+    amountKobo: toKobo(transfer.amount),
+    feeKobo: toKobo(transfer.fee_charged ?? transfer.fees),
+    amount: koboToNaira(transfer.amount),
+    fee: koboToNaira(transfer.fee_charged ?? transfer.fees),
     currency: transfer.currency || "NGN",
     status: transfer.status || "",
     reason: transfer.reason || "",
@@ -167,8 +179,10 @@ function normalizeTransfer(transfer = {}) {
 function normalizeTransaction(tx = {}) {
   return {
     id: tx.id,
-    amount: Number(tx.amount || 0) / 100,
-    fees: Number(tx.fees || 0) / 100,
+    amountKobo: toKobo(tx.amount),
+    feesKobo: toKobo(tx.fees),
+    amount: koboToNaira(tx.amount),
+    fees: koboToNaira(tx.fees),
     currency: tx.currency || "NGN",
     status: tx.status || "",
     reference: tx.reference || "",
@@ -260,8 +274,8 @@ export async function getPaystackTransactionTotals({ from, to } = {}) {
     const ngnPending = (data.pending_transfers_by_currency || []).find((row) => row.currency === "NGN");
     return {
       totalTransactions: Number(data.total_transactions || 0),
-      totalVolume: Number(ngnVolume?.amount ?? data.total_volume ?? 0) / 100,
-      pendingTransfers: Number(ngnPending?.amount ?? data.pending_transfers ?? 0) / 100,
+      totalVolume: koboToNaira(ngnVolume?.amount ?? data.total_volume),
+      pendingTransfers: koboToNaira(ngnPending?.amount ?? data.pending_transfers),
     };
   } catch {
     return null;
@@ -296,14 +310,42 @@ export async function getPaystackAccountActivity({ page = 1, perPage = 25, from,
 /* A balance-ledger Transfer row exposes Paystack's internal model_row. Fetch
    its transfer record so the admin screen can match the provider reference to
    Tictify's local organizer withdrawal without guessing from amount/date. */
+const FINAL_TRANSFER_STATUSES = new Set(["success", "failed", "reversed"]);
+const transferLookupCache = new Map();
+
 export async function getPaystackTransfer(idOrCode) {
   if (!paystackConfigured || idOrCode == null || idOrCode === "") return null;
+  const key = String(idOrCode);
+  if (transferLookupCache.has(key)) return transferLookupCache.get(key);
   try {
-    const body = await paystackGet(`/transfer/${encodeURIComponent(idOrCode)}`);
-    return body.data || null;
+    const body = await paystackGet(`/transfer/${encodeURIComponent(key)}`);
+    const transfer = body.data || null;
+    // A finished transfer never changes again, so it is safe to remember.
+    if (transfer && FINAL_TRANSFER_STATUSES.has(transfer.status)) {
+      if (transferLookupCache.size > 5000) transferLookupCache.clear();
+      transferLookupCache.set(key, transfer);
+    }
+    return transfer;
   } catch {
     return null;
   }
+}
+
+/* Look up many transfers without firing them all at once: a burst of 100
+   parallel calls gets rate-limited, and a failed lookup must never be
+   mistaken for "this payout has no owner". Returns Map(id -> transfer|null). */
+export async function getPaystackTransfersByIds(ids, concurrency = 4) {
+  const unique = [...new Set(ids.filter((id) => id != null && id !== "").map(String))];
+  const found = new Map();
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < unique.length) {
+      const id = unique[cursor++];
+      found.set(id, await getPaystackTransfer(id));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, unique.length) }, worker));
+  return found;
 }
 
 /* Live Paystack account view for admin reporting. The ledger endpoint is
