@@ -66,3 +66,16 @@ test("summary: paid totals count only successful NGN transfers, in exact kobo", 
   assert.equal(s.totalPaidOut, 24900.4);
   assert.equal(s.otherCurrency, 1);
 });
+
+test("history never asks Paystack for more than 1095 days back", async () => {
+  const { effectiveHistoryFrom, paystackEarliestFrom, PAYSTACK_MAX_LOOKBACK_DAYS } = await import("../src/services/paystack.service.js");
+  const now = Date.parse("2026-12-22T12:00:00.000Z");
+  const earliest = paystackEarliestFrom(now);
+  const ageDays = (now - Date.parse(earliest)) / 864e5;
+  assert.ok(ageDays < PAYSTACK_MAX_LOOKBACK_DAYS, "stays inside Paystack's limit");
+  assert.equal(ageDays, PAYSTACK_MAX_LOOKBACK_DAYS - 1);
+  // the old default (2015) is clamped instead of being rejected by Paystack
+  assert.equal(effectiveHistoryFrom("2015-01-01T00:00:00.000Z", now), earliest);
+  // a start inside the window is left exactly as chosen
+  assert.equal(effectiveHistoryFrom("2026-01-31T23:00:00.000Z", now), "2026-01-31T23:00:00.000Z");
+});

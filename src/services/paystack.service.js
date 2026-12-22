@@ -199,19 +199,38 @@ function normalizeTransaction(tx = {}) {
   };
 }
 
-/* "All time" must be explicit. Without a from date some Paystack list
-   endpoints only return a recent window, so every history call is pinned
-   to the account's inception (override with PAYSTACK_HISTORY_FROM, e.g.
-   2023-04-01) and runs up to "now" unless the admin picks a range. */
+/* Where the company's Paystack history starts: 1 January 2026, 00:00
+   Lagos time (UTC+1). Every history call runs from here up to "now" unless
+   the admin picks a range. Override with PAYSTACK_HISTORY_FROM (any date
+   Date() parses, e.g. 2026-01-01T00:00:00+01:00). */
+export const DEFAULT_HISTORY_FROM = "2026-01-01T00:00:00.000+01:00";
 export const PAYSTACK_HISTORY_FROM = (() => {
   const raw = process.env.PAYSTACK_HISTORY_FROM;
-  const d = raw ? new Date(raw) : null;
-  return d && !Number.isNaN(d.getTime()) ? d.toISOString() : "2015-01-01T00:00:00.000Z";
+  const d = new Date(raw || DEFAULT_HISTORY_FROM);
+  return Number.isNaN(d.getTime()) ? new Date(DEFAULT_HISTORY_FROM).toISOString() : d.toISOString();
 })();
 
-function dateQuery({ from, to } = {}) {
+/* Paystack rejects list queries whose "from" is more than 1095 days ago
+   ("From must be within the last 1095 days"), which made the whole ledger
+   and transfer history fail. List calls are clamped to the oldest date the
+   API serves, kept one day inside the limit so clock skew can't trip it. */
+export const PAYSTACK_MAX_LOOKBACK_DAYS = 1095;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export function paystackEarliestFrom(now = Date.now()) {
+  return new Date(now - (PAYSTACK_MAX_LOOKBACK_DAYS - 1) * DAY_MS).toISOString();
+}
+
+/* The "from" actually sent to Paystack for a list call. */
+export function effectiveHistoryFrom(from, now = Date.now()) {
+  const requested = from || PAYSTACK_HISTORY_FROM;
+  const earliest = paystackEarliestFrom(now);
+  return new Date(requested).getTime() < new Date(earliest).getTime() ? earliest : requested;
+}
+
+function dateQuery({ from, to } = {}, { clamp = true } = {}) {
   return {
-    from: from || PAYSTACK_HISTORY_FROM,
+    from: clamp ? effectiveHistoryFrom(from) : from || PAYSTACK_HISTORY_FROM,
     to: to || new Date().toISOString(),
   };
 }
@@ -268,7 +287,8 @@ export async function getAllPaystackTransfers({ maxPages = 1000 } = {}) {
 export async function getPaystackTransactionTotals({ from, to } = {}) {
   if (!paystackConfigured) return null;
   try {
-    const body = await paystackGet("/transaction/totals", dateQuery({ from, to }));
+    // Same start date as the lists; this endpoint is not subject to the 1095-day cap.
+    const body = await paystackGet("/transaction/totals", dateQuery({ from, to }, { clamp: false }));
     const data = body.data || {};
     const ngnVolume = (data.total_volume_by_currency || []).find((row) => row.currency === "NGN");
     const ngnPending = (data.pending_transfers_by_currency || []).find((row) => row.currency === "NGN");

@@ -9,8 +9,23 @@ import {
   getPaystackTransactionTotals,
   koboToNaira,
   toKobo,
+  effectiveHistoryFrom,
   PAYSTACK_HISTORY_FROM,
+  PAYSTACK_MAX_LOOKBACK_DAYS,
 } from "../services/paystack.service.js";
+
+/* Paystack's list API only reaches back 1095 days. When the account (or the
+   admin's chosen start) is older than that, say so instead of implying the
+   list is complete. */
+function historyWindow(from) {
+  const requested = from || PAYSTACK_HISTORY_FROM;
+  const historyFrom = effectiveHistoryFrom(from);
+  return {
+    historyFrom,
+    historyLimited: historyFrom !== requested,
+    historyLimitDays: PAYSTACK_MAX_LOOKBACK_DAYS,
+  };
+}
 
 /* Any Paystack payout that cannot be matched to a Tictify organizer
    withdrawal is attributed to this person, so every naira that leaves
@@ -161,10 +176,13 @@ function readQuery(req) {
   };
 }
 
-function providerFailure(res, result) {
+/* The live balance is fetched separately from the list, so a list failure
+   must not hide it. */
+function providerFailure(res, result, availableBalance = null) {
   return res.status(result.configured ? 502 : 503).json({
     message: result.error,
     configured: result.configured,
+    availableBalance,
   });
 }
 
@@ -176,8 +194,8 @@ export const adminPaystackActivity = async (req, res) => {
   try {
     if (view === "transactions") {
       const [result, availableBalance] = await Promise.all([getPaystackTransactions(query), getAvailableBalance()]);
-      if (result.error && !result.entries.length) return providerFailure(res, result);
-      return res.json({ view, configured: result.configured, availableBalance, entries: result.entries, meta: result.meta, fetchedAt: result.fetchedAt, historyFrom: query.from || PAYSTACK_HISTORY_FROM, warning: result.error || null });
+      if (result.error && !result.entries.length) return providerFailure(res, result, availableBalance);
+      return res.json({ view, configured: result.configured, availableBalance, entries: result.entries, meta: result.meta, fetchedAt: result.fetchedAt, ...historyWindow(query.from), warning: result.error || null });
     }
 
     if (view === "transfers") {
@@ -186,12 +204,12 @@ export const adminPaystackActivity = async (req, res) => {
         getAvailableBalance(),
         loadLinkedWithdrawals(),
       ]);
-      if (result.error && !result.entries.length) return providerFailure(res, result);
+      if (result.error && !result.entries.length) return providerFailure(res, result, availableBalance);
       const entries = result.entries.map((transfer) => ({
         ...transfer,
         ...attributeTransfer([transfer.id, transfer.reference, transfer.transferCode], byReference),
       }));
-      return res.json({ view, configured: result.configured, availableBalance, entries, meta: result.meta, fetchedAt: result.fetchedAt, historyFrom: query.from || PAYSTACK_HISTORY_FROM, warning: result.error || null, unlinkedOwner: UNLINKED_TRANSFER_OWNER });
+      return res.json({ view, configured: result.configured, availableBalance, entries, meta: result.meta, fetchedAt: result.fetchedAt, ...historyWindow(query.from), warning: result.error || null, unlinkedOwner: UNLINKED_TRANSFER_OWNER });
     }
 
     const [activity, availableBalance, byReference] = await Promise.all([
@@ -199,7 +217,7 @@ export const adminPaystackActivity = async (req, res) => {
       getAvailableBalance(),
       loadLinkedWithdrawals(),
     ]);
-    if (activity.error && !activity.entries.length) return providerFailure(res, activity);
+    if (activity.error && !activity.entries.length) return providerFailure(res, activity, availableBalance);
 
     const transferIds = activity.entries
       .filter((entry) => String(entry.source).toLowerCase() === "transfer" && entry.sourceId)
@@ -226,7 +244,7 @@ export const adminPaystackActivity = async (req, res) => {
       entries,
       meta: activity.meta,
       fetchedAt: activity.fetchedAt,
-      historyFrom: query.from || PAYSTACK_HISTORY_FROM,
+      ...historyWindow(query.from),
       warning: activity.error
         || (unverified ? `${unverified} transfer${unverified > 1 ? "s" : ""} on this page couldn't be verified with Paystack. Refresh to retry.` : null),
       unlinkedOwner: UNLINKED_TRANSFER_OWNER,
@@ -323,7 +341,7 @@ export const adminPaystackSummary = async (req, res) => {
 
     const data = {
       generatedAt: new Date().toISOString(),
-      historyFrom: PAYSTACK_HISTORY_FROM,
+      ...historyWindow(),
       availableBalance,
       collections: totals,
       transfers: {
