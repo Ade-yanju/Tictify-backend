@@ -136,3 +136,43 @@ test("settlements: main-account settlements go to the owner, split by status", (
   assert.equal(r.settlements.owner, "Nelson");
   assert.equal(r.settlements.account, "Moniepoint");
 });
+
+test("money linked to Nelson: auto-settlements and balance transfers are kept apart", () => {
+  const WD = "65a1f0c2b3d4e5f6a7b8c9d0";
+  const withdrawals = [
+    { _id: WD, status: "SUCCESS", paystackReference: `wd_${WD}`, amount: 25000, netAmount: 24900, paidAt: "2026-03-01T10:00:00Z", organizer: { name: "Ada" } },
+  ];
+  const settlements = [
+    { id: 1, status: "success", currency: "NGN", paidKobo: 10000050 },  // ₦100,000.50 auto-settled
+    { id: 2, status: "pending", currency: "NGN", paidKobo: 200000 },
+  ];
+  const transfers = [
+    // organizer payout (retry reference) — not Nelson's
+    { id: 10, reference: `wd_${WD}_lq1x9`, status: "success", currency: "NGN", amountKobo: 2490000, feeKobo: 5000 },
+    // transfers someone started from the balance
+    { id: 11, reference: "manual-a", status: "success", currency: "NGN", amountKobo: 5000025, feeKobo: 5000, recipientName: "NELSON A.", bankName: "Moniepoint MFB", accountLast4: "4410" },
+    { id: 12, reference: "manual-b", status: "success", currency: "NGN", amountKobo: 1000000, feeKobo: 2500, recipientName: "NELSON A.", bankName: "Moniepoint MFB", accountLast4: "4410" },
+    { id: 13, reference: "manual-c", status: "success", currency: "NGN", amountKobo: 300000, feeKobo: 1000, recipientName: "OTHER PERSON", bankName: "GTBank", accountLast4: "0001" },
+    { id: 14, reference: "manual-d", status: "failed", currency: "NGN", amountKobo: 700000 },
+    { id: 15, reference: "manual-e", status: "pending", currency: "NGN", amountKobo: 400000 },
+  ];
+  const r = buildRevenueBreakdown({ withdrawals, settlements, transfers, availableBalance: 12345.67, from: FROM, to: TO });
+
+  // type 1 — straight to the settlement account, no transfer
+  assert.equal(r.owner.autoSettled.amount, 100000.5);
+  assert.equal(r.owner.autoSettled.count, 1);
+  assert.equal(r.owner.autoSettled.pending, 2000);
+  // type 2 — left the balance by a transfer someone started
+  assert.equal(r.owner.fromBalance.amount, 63000.25);
+  assert.equal(r.owner.fromBalance.count, 3);
+  assert.equal(r.owner.fromBalance.fees, 85);
+  assert.equal(r.owner.fromBalance.failed, 7000);
+  assert.equal(r.owner.fromBalance.pending, 4000);
+  assert.deepEqual(r.owner.fromBalance.recipients[0], { recipient: "NELSON A. · Moniepoint MFB · ····4410", count: 2, amount: 60000.25 });
+  assert.equal(r.owner.fromBalance.recipients[1].recipient, "OTHER PERSON · GTBank · ····0001");
+  // kept separate, then totalled
+  assert.equal(r.owner.total, 163000.75);
+  assert.equal(r.headline.linkedToOwner, 163000.75);
+  assert.equal(r.owner.stillInBalance, 12345.67);
+  assert.equal(r.owner.organizerTransfersPaid, 24900);
+});

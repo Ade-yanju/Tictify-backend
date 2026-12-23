@@ -21,14 +21,20 @@ import Withdrawal from "../models/Withdrawal.js";
 import {
   getAllPaystackTransactions,
   getAllPaystackSettlements,
+  getAllPaystackTransfers,
+  getAvailableBalance,
   effectiveHistoryFrom,
   koboToNaira,
   PAYSTACK_HISTORY_FROM,
 } from "./paystack.service.js";
 import { hasPaystackPayout, isManualPayout, isPaidOut } from "../utils/withdrawalStatus.js";
+import { buildWithdrawalReferenceMap, matchWithdrawal } from "../utils/paystackMatch.js";
 
 export const SETTLEMENT_OWNER = process.env.PAYSTACK_SETTLEMENT_OWNER || "Nelson";
 export const SETTLEMENT_ACCOUNT = process.env.PAYSTACK_SETTLEMENT_ACCOUNT || "Moniepoint";
+/* Transfers from the balance that match no organizer withdrawal belong to
+   this person (same rule as the activity screen). */
+export const UNLINKED_OWNER = process.env.PAYSTACK_UNLINKED_OWNER || "Nelson";
 
 /* Naira stored in Mongo → integer kobo. */
 const k = (naira) => {
@@ -62,10 +68,13 @@ export function buildRevenueBreakdown({
   signupsByRef = new Map(),
   withdrawals = [],
   settlements = [],
+  transfers = [],
+  availableBalance = null,
   from,
   to,
   settlementOwner = SETTLEMENT_OWNER,
   settlementAccount = SETTLEMENT_ACCOUNT,
+  transferOwner = UNLINKED_OWNER,
 }) {
   const c = {
     grossKobo: 0, count: 0, paystackFeeKobo: 0,
@@ -200,6 +209,38 @@ export function buildRevenueBreakdown({
     }
   }
 
+  // ── Type 2: settled money that sat in the Paystack balance and left by a
+  // transfer someone started. Transfers matching an organizer withdrawal are
+  // payouts; every other one is linked to the owner. ──
+  const byReference = buildWithdrawalReferenceMap(withdrawals);
+  const t = { paidKobo: 0, paidCount: 0, feesKobo: 0, pendingKobo: 0, pendingCount: 0, failedKobo: 0, failedCount: 0, organizerPaidKobo: 0, organizerPaidCount: 0 };
+  const recipients = new Map();
+  for (const tr of transfers) {
+    if (!isNgn(tr)) continue;
+    const amount = tr.amountKobo != null ? tr.amountKobo : k(tr.amount);
+    const status = String(tr.status || "").toLowerCase();
+    if (matchWithdrawal([tr.id, tr.reference, tr.transferCode], byReference)) {
+      if (status === "success") { t.organizerPaidKobo += amount; t.organizerPaidCount += 1; }
+      continue;
+    }
+    if (status === "success") {
+      t.paidKobo += amount;
+      t.paidCount += 1;
+      t.feesKobo += tr.feeKobo != null ? tr.feeKobo : k(tr.fee);
+      const who = [tr.recipientName || "Unknown recipient", tr.bankName, tr.accountLast4 ? `····${tr.accountLast4}` : ""].filter(Boolean).join(" · ");
+      const row = recipients.get(who) || { recipient: who, count: 0, kobo: 0 };
+      row.count += 1;
+      row.kobo += amount;
+      recipients.set(who, row);
+    } else if (["failed", "reversed", "rejected", "abandoned"].includes(status)) {
+      t.failedKobo += amount;
+      t.failedCount += 1;
+    } else {
+      t.pendingKobo += amount;
+      t.pendingCount += 1;
+    }
+  }
+
   const out = (b) => ({ count: b.count, amountToBank: naira(b.toBankKobo), walletDebited: naira(b.walletKobo), fees: naira(b.feesKobo) });
   const paidToBankKobo = viaPaystack.toBankKobo + manual.toBankKobo;
 
@@ -212,6 +253,39 @@ export function buildRevenueBreakdown({
       ticketRevenue: naira(c.ticketKobo),
       paidToOrganizers: naira(paidToBankKobo),
       settledToOwner: naira(s.settledKobo),
+      transferredToOwner: naira(t.paidKobo),
+      linkedToOwner: naira(s.settledKobo + t.paidKobo),
+    },
+    // Money linked to the owner, kept as two separate kinds.
+    owner: {
+      name: transferOwner,
+      autoSettled: {
+        // Type 1: Paystack paid it straight to the settlement account — no transfer.
+        account: settlementAccount,
+        amount: naira(s.settledKobo),
+        count: s.settledCount,
+        pending: naira(s.pendingKobo),
+        pendingCount: s.pendingCount,
+      },
+      fromBalance: {
+        // Type 2: settled into the Paystack balance, then sent out by a transfer.
+        amount: naira(t.paidKobo),
+        count: t.paidCount,
+        fees: naira(t.feesKobo),
+        pending: naira(t.pendingKobo),
+        pendingCount: t.pendingCount,
+        failed: naira(t.failedKobo),
+        failedCount: t.failedCount,
+        recipients: [...recipients.values()]
+          .sort((a, b) => b.kobo - a.kobo)
+          .slice(0, 20)
+          .map((r) => ({ recipient: r.recipient, count: r.count, amount: naira(r.kobo) })),
+      },
+      total: naira(s.settledKobo + t.paidKobo),
+      // Settled money still waiting in the Paystack balance (live).
+      stillInBalance: availableBalance == null ? null : Number(availableBalance),
+      organizerTransfersPaid: naira(t.organizerPaidKobo),
+      organizerTransfersCount: t.organizerPaidCount,
     },
     collected: {
       total: naira(c.grossKobo),
@@ -283,10 +357,13 @@ async function findByChunks(Model, field, values, select) {
 }
 
 async function loadRevenue({ from, to }) {
-  const [txResult, settlementResult, withdrawals] = await Promise.all([
+  const [txResult, settlementResult, transferResult, availableBalance, withdrawals] = await Promise.all([
     getAllPaystackTransactions({ from, to, status: "success" }),
     getAllPaystackSettlements({ from, to }),
-    Withdrawal.find({ status: { $in: ["APPROVED", "PAID", "SUCCESS", "PENDING", "PROCESSING"] } })
+    getAllPaystackTransfers({ from, to }),
+    getAvailableBalance(),
+    // Every withdrawal: failed ones still identify their Paystack transfers.
+    Withdrawal.find({})
       .select("organizer amount netAmount transferFee status bankDetails paystackReference paystackTransferCode paidAt approvedAt createdAt updatedAt")
       .populate("organizer", "name email")
       .lean(),
@@ -305,19 +382,20 @@ async function loadRevenue({ from, to }) {
 
   const breakdown = buildRevenueBreakdown({
     transactions: txResult.entries, paymentsByRef, plansById, signupsByRef, withdrawals,
-    settlements: settlementResult.entries, from, to,
+    settlements: settlementResult.entries, transfers: transferResult.entries, availableBalance, from, to,
   });
 
   const warnings = [];
   if (!txResult.complete) warnings.push(`Paystack payments: ${txResult.error || "not every page loaded"} — collected figures may be incomplete.`);
   if (!settlementResult.complete) warnings.push(`Paystack settlements: ${settlementResult.error || "not every page loaded"} — settlement figures may be incomplete.`);
+  if (!transferResult.complete) warnings.push(`Paystack transfers: ${transferResult.error || "not every page loaded"} — transfer figures may be incomplete.`);
 
   return {
     ...breakdown,
     historyFrom: effectiveHistoryFrom(from),
     defaultHistoryFrom: PAYSTACK_HISTORY_FROM,
     generatedAt: new Date().toISOString(),
-    complete: txResult.complete && settlementResult.complete,
+    complete: txResult.complete && settlementResult.complete && transferResult.complete,
     warnings,
   };
 }

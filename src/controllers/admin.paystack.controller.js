@@ -16,6 +16,9 @@ import {
 } from "../services/paystack.service.js";
 import { getRevenueBreakdown, SETTLEMENT_ACCOUNT, SETTLEMENT_OWNER } from "../services/paystackRevenue.service.js";
 import { payoutChannel, withdrawalDisplayStatus } from "../utils/withdrawalStatus.js";
+import { buildWithdrawalReferenceMap, matchWithdrawal } from "../utils/paystackMatch.js";
+
+export { matchWithdrawal };
 
 /* Paystack's list API only reaches back 1095 days. When the account (or the
    admin's chosen start) is older than that, say so instead of implying the
@@ -51,17 +54,6 @@ export function isoDate(value, endOfDay = false) {
   return Number.isNaN(stamp.getTime()) ? undefined : stamp.toISOString();
 }
 
-function withdrawalReferenceSet(withdrawal) {
-  return [
-    withdrawal.paystackReference,
-    withdrawal.paystackTransferCode,
-    `wd_${withdrawal._id}`,
-    String(withdrawal._id),
-  ]
-    .filter(Boolean)
-    .map(String);
-}
-
 function withdrawalSummary(withdrawal) {
   if (!withdrawal) return null;
   return {
@@ -95,29 +87,7 @@ async function loadLinkedWithdrawals() {
     .populate("organizer", "name email")
     .lean();
 
-  const byReference = new Map();
-  for (const withdrawal of withdrawals) {
-    for (const reference of withdrawalReferenceSet(withdrawal)) byReference.set(reference, withdrawal);
-  }
-  return byReference;
-}
-
-/* A retried payout is sent as wd_<withdrawalId>_<suffix>; its base is the
-   withdrawal's own reference. */
-function referenceCandidates(reference) {
-  const text = String(reference);
-  const base = text.match(/^(wd_[a-f0-9]{24})_/i);
-  return base ? [text, base[1]] : [text];
-}
-
-export function matchWithdrawal(references, byReference) {
-  for (const reference of references.filter((r) => r != null && r !== "")) {
-    for (const candidate of referenceCandidates(reference)) {
-      const match = byReference.get(candidate);
-      if (match) return match;
-    }
-  }
-  return null;
+  return buildWithdrawalReferenceMap(withdrawals);
 }
 
 const NELSON_ATTRIBUTION = () => ({
