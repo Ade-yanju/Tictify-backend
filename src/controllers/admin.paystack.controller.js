@@ -14,7 +14,8 @@ import {
   PAYSTACK_HISTORY_FROM,
   PAYSTACK_MAX_LOOKBACK_DAYS,
 } from "../services/paystack.service.js";
-import { getRevenueBreakdown, SETTLEMENT_ACCOUNT, SETTLEMENT_OWNER } from "../services/paystackRevenue.service.js";
+import { EVIDENCE_KINDS, getRevenueBreakdown, getRevenueEvidence, SETTLEMENT_ACCOUNT, SETTLEMENT_OWNER } from "../services/paystackRevenue.service.js";
+import { getPaystackSettlementTransactions } from "../services/paystack.service.js";
 import { payoutChannel, withdrawalDisplayStatus } from "../utils/withdrawalStatus.js";
 import { buildWithdrawalReferenceMap, matchWithdrawal } from "../utils/paystackMatch.js";
 
@@ -371,5 +372,41 @@ export const adminPaystackRevenue = async (req, res) => {
   } catch (error) {
     console.error("ADMIN PAYSTACK REVENUE ERROR:", error);
     return res.status(500).json({ message: "Unable to build the revenue breakdown" });
+  }
+};
+
+/* GET /api/admin/paystack-activity/revenue/evidence?kind=&from=&to=
+   The exact records a figure was added up from (same load as the figure). */
+export const adminPaystackRevenueEvidence = async (req, res) => {
+  try {
+    const kind = String(req.query.kind || "");
+    if (!EVIDENCE_KINDS.includes(kind)) return res.status(400).json({ message: "Unknown evidence kind" });
+    const { from, to } = readQuery(req);
+    return res.json(await getRevenueEvidence({ from, to, kind }));
+  } catch (error) {
+    console.error("ADMIN PAYSTACK EVIDENCE ERROR:", error);
+    return res.status(500).json({ message: "Unable to load the records" });
+  }
+};
+
+/* GET /api/admin/paystack-activity/settlements/:id/transactions
+   The customer payments Paystack paid out in one settlement. */
+export const adminPaystackSettlementTransactions = async (req, res) => {
+  try {
+    const result = await getPaystackSettlementTransactions(req.params.id);
+    if (result.error && !result.entries.length) return res.status(502).json({ message: result.error });
+    const ngn = result.entries.filter((t) => !t.currency || t.currency === "NGN");
+    const sum = (pick) => ngn.reduce((kobo, t) => kobo + (pick(t) || 0), 0) / 100;
+    return res.json({
+      settlementId: req.params.id,
+      complete: result.complete,
+      warning: result.error || null,
+      count: ngn.length,
+      totals: { amount: sum((t) => t.amountKobo), paystackFee: sum((t) => t.feesKobo) },
+      rows: ngn.map((t) => ({ date: t.paidAt || t.createdAt, reference: t.reference, transactionId: t.id, customer: t.customerEmail, status: t.status, amount: t.amount, paystackFee: t.fees })),
+    });
+  } catch (error) {
+    console.error("ADMIN PAYSTACK SETTLEMENT TX ERROR:", error);
+    return res.status(500).json({ message: "Unable to load this settlement" });
   }
 };

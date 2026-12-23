@@ -61,21 +61,25 @@ function paystackError(message, category = "TRANSIENT") {
   return error;
 }
 
+function normalizeLedgerEntry(entry = {}) {
+  return {
+    id: entry.id,
+    differenceKobo: toKobo(entry.difference),
+    balanceKobo: toKobo(entry.balance),
+    difference: koboToNaira(entry.difference),
+    balance: koboToNaira(entry.balance),
+    currency: entry.currency || "NGN",
+    reason: entry.reason || "",
+    source: entry.model_responsible || "Paystack",
+    sourceId: entry.model_row || null,
+    createdAt: entry.createdAt || entry.created_at || null,
+  };
+}
+
 function normalizeLedgerEntries(entries = []) {
   return entries
     .filter((entry) => !entry.currency || entry.currency === "NGN")
-    .map((entry) => ({
-      id: entry.id,
-      differenceKobo: toKobo(entry.difference),
-      balanceKobo: toKobo(entry.balance),
-      difference: koboToNaira(entry.difference),
-      balance: koboToNaira(entry.balance),
-      currency: entry.currency || "NGN",
-      reason: entry.reason || "",
-      source: entry.model_responsible || "Paystack",
-      sourceId: entry.model_row || null,
-      createdAt: entry.createdAt || entry.created_at || null,
-    }));
+    .map(normalizeLedgerEntry);
 }
 
 function classifyTransferError(message = "") {
@@ -355,6 +359,20 @@ export async function getPaystackSettlements({ page = 1, perPage = 25, from, to 
 
 export async function getAllPaystackSettlements({ from, to, maxPages = 200 } = {}) {
   return walkPaystackList("/settlement", { query: dateQuery({ from, to }), normalize: normalizeSettlement, label: "settlements", maxPages });
+}
+
+/* Every movement of the Paystack balance in the window — Paystack's own
+   running balance, used to prove where money came from and went. */
+export async function getAllPaystackLedger({ from, to, maxPages = 1000 } = {}) {
+  return walkPaystackList("/balance/ledger", { query: dateQuery({ from, to }), normalize: normalizeLedgerEntry, label: "ledger entries", maxPages });
+}
+
+/* The customer payments Paystack bundled into one settlement. */
+export async function getPaystackSettlementTransactions(settlementId, { maxPages = 50 } = {}) {
+  if (settlementId == null || !/^\d+$/.test(String(settlementId))) {
+    return { entries: [], complete: false, error: "Invalid settlement id" };
+  }
+  return walkPaystackList(`/settlement/${settlementId}/transactions`, { normalize: normalizeTransaction, label: "settlement transactions", maxPages });
 }
 
 /* All-time collection totals straight from Paystack. */

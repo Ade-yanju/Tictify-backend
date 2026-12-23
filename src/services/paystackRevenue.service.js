@@ -22,6 +22,7 @@ import {
   getAllPaystackTransactions,
   getAllPaystackSettlements,
   getAllPaystackTransfers,
+  getAllPaystackLedger,
   getAvailableBalance,
   effectiveHistoryFrom,
   koboToNaira,
@@ -85,6 +86,10 @@ export function buildRevenueBreakdown({
   };
   const unmatched = [];
   const planPrincipal = new Map();
+  // Evidence: the exact records behind each figure, collected in the same
+  // loops that add them up (kobo; converted on return).
+  const ev = { collected: [], paidToOrganizers: [], autoSettled: [], fromBalance: [] };
+  const planRows = new Map();
 
   for (const tx of transactions) {
     if (String(tx.status || "success").toLowerCase() !== "success") continue;
@@ -94,6 +99,12 @@ export function buildRevenueBreakdown({
     c.grossKobo += amount;
     c.paystackFeeKobo += fee;
     c.count += 1;
+    const row = {
+      date: tx.paidAt || tx.createdAt || null, reference: tx.reference || "", transactionId: tx.id ?? "",
+      customer: tx.customerEmail || "", channel: tx.channel || "",
+      amount, paystackFee: fee, tictifyFee: 0, ticketRevenue: 0, kind: "", note: "",
+    };
+    ev.collected.push(row);
 
     const payment = paymentsByRef.get(String(tx.reference));
     if (payment && (payment.paymentType === "INSTALLMENT" || payment.installmentPlan)) {
@@ -103,6 +114,9 @@ export function buildRevenueBreakdown({
       c.ticketTxFeeKobo += fee;
       const planId = String(payment.installmentPlan || `payment:${payment.reference}`);
       planPrincipal.set(planId, (planPrincipal.get(planId) || 0) + (amount - processing));
+      row.kind = "Installment payment";
+      if (!planRows.has(planId)) planRows.set(planId, []);
+      planRows.get(planId).push(row);
       continue;
     }
     if (payment) {
@@ -118,15 +132,21 @@ export function buildRevenueBreakdown({
       // Recovered from Paystack metadata when the order record was missing:
       // the whole payment was booked as ticket revenue, with no fee split.
       if (!tictify && !processing && ticket === amount) c.recoveredCount += 1;
+      row.kind = !tictify && !processing && ticket === amount ? "Ticket order (rebuilt from Paystack, no fee split)" : "Ticket order";
+      row.tictifyFee = tictify;
+      row.ticketRevenue = ticket;
+      if (amount !== ticket + tictify + processing) row.note = `Paystack amount differs from the order record by ${naira(amount - (ticket + tictify + processing))}`;
       continue;
     }
     if (signupsByRef.has(String(tx.reference))) {
       c.membershipKobo += amount;
       c.membershipCount += 1;
+      row.kind = "Affiliate membership";
       continue;
     }
     c.unmatchedKobo += amount;
     c.unmatchedCount += 1;
+    row.kind = "Not matched to a Tictify record";
     if (unmatched.length < 50) {
       unmatched.push({
         reference: tx.reference, amount: naira(amount), paystackFee: naira(fee),
@@ -142,13 +162,25 @@ export function buildRevenueBreakdown({
   for (const [planId, principal] of planPrincipal) {
     const plan = plansById.get(planId);
     const split = plan ? k(plan.ticketSubtotal) + k(plan.platformFee) : -1;
+    const rowsForPlan = (planRows.get(planId) || []).sort((a, b) => new Date(a.date) - new Date(b.date));
     if (plan && plan.status === "PAID" && principal === split) {
       c.ticketKobo += k(plan.ticketSubtotal);
       c.tictifyKobo += k(plan.platformFee);
       completedPlans += 1;
+      // The plan's ticket revenue + Tictify fee are booked on its final payment.
+      rowsForPlan.forEach((r, i) => {
+        if (i === rowsForPlan.length - 1) {
+          r.ticketRevenue = k(plan.ticketSubtotal);
+          r.tictifyFee = k(plan.platformFee);
+          r.note = `Completes installment plan ${planId} (${rowsForPlan.length} payments)`;
+        } else {
+          r.note = `Part of installment plan ${planId} — counted on its final payment`;
+        }
+      });
     } else {
       c.heldKobo += principal;
       heldPlans += 1;
+      rowsForPlan.forEach((r) => { r.note = `Deposit for installment plan ${planId} — not finished, held`; });
     }
   }
 
@@ -167,6 +199,15 @@ export function buildRevenueBreakdown({
       target.toBankKobo += toBank;
       target.walletKobo += k(w.amount);
       target.feesKobo += k(w.transferFee);
+      ev.paidToOrganizers.push({
+        date: withdrawalPaidDate(w), withdrawalId: String(w._id),
+        organizer: w.organizer?.name || "Organizer", organizerEmail: w.organizer?.email || "",
+        channel: target === manual ? "Manual (outside Paystack)" : "Paystack transfer",
+        paystackReference: w.paystackReference || w.paystackTransferCode || "",
+        storedStatus: w.status, bank: w.bankDetails?.bankName || "",
+        accountLast4: String(w.bankDetails?.accountNumber || "").slice(-4),
+        amount: toBank, walletDebited: k(w.amount), fee: k(w.transferFee), counted: true,
+      });
       if (target === manual) {
         manualItems.push({
           id: String(w._id),
@@ -196,6 +237,11 @@ export function buildRevenueBreakdown({
     if (!isNgn(st)) continue;
     if (st.subaccountCode) { s.subaccountKobo += st.paidKobo || 0; s.subaccountCount += 1; continue; }
     const status = String(st.status || "").toLowerCase();
+    ev.autoSettled.push({
+      date: st.settlementDate || st.createdAt || null, settlementId: st.id ?? "", status,
+      amount: st.paidKobo || 0, processed: st.processedKobo || 0, fee: st.feesKobo || 0, deductions: st.deductionsKobo || 0,
+      counted: ["success", "successful", "settled", "paid"].includes(status),
+    });
     if (status === "success" || status === "successful" || status === "settled" || status === "paid") {
       s.settledKobo += st.paidKobo || 0;
       s.settledCount += 1;
@@ -223,6 +269,12 @@ export function buildRevenueBreakdown({
       if (status === "success") { t.organizerPaidKobo += amount; t.organizerPaidCount += 1; }
       continue;
     }
+    ev.fromBalance.push({
+      date: tr.transferredAt || tr.createdAt || null, transferId: tr.id ?? "", reference: tr.reference || "",
+      transferCode: tr.transferCode || "", recipient: tr.recipientName || "Unknown recipient",
+      bank: tr.bankName || "", accountLast4: tr.accountLast4 || "", reason: tr.reason || "", status,
+      amount, fee: tr.feeKobo != null ? tr.feeKobo : k(tr.fee), counted: status === "success",
+    });
     if (status === "success") {
       t.paidKobo += amount;
       t.paidCount += 1;
@@ -243,6 +295,29 @@ export function buildRevenueBreakdown({
 
   const out = (b) => ({ count: b.count, amountToBank: naira(b.toBankKobo), walletDebited: naira(b.walletKobo), fees: naira(b.feesKobo) });
   const paidToBankKobo = viaPaystack.toBankKobo + manual.toBankKobo;
+
+  const MONEY = new Set(["amount", "paystackFee", "tictifyFee", "ticketRevenue", "walletDebited", "fee", "processed", "deductions"]);
+  const finish = (rows) => {
+    const totals = {};
+    const counted = rows.filter((r) => r.counted !== false);
+    for (const key of MONEY) {
+      if (rows.some((r) => key in r)) totals[key] = naira(counted.reduce((sum, r) => sum + (r[key] || 0), 0));
+    }
+    return {
+      count: counted.length,
+      totals,
+      rows: rows
+        .slice()
+        .sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0))
+        .map((r) => Object.fromEntries(Object.entries(r).map(([key, v]) => [key, MONEY.has(key) ? naira(v) : v]))),
+    };
+  };
+  const evidence = {
+    collected: finish(ev.collected),
+    paidToOrganizers: finish(ev.paidToOrganizers),
+    autoSettled: finish(ev.autoSettled),
+    fromBalance: finish(ev.fromBalance),
+  };
 
   return {
     range: { from: from || null, to: to || null },
@@ -325,6 +400,7 @@ export function buildRevenueBreakdown({
       manual: { ...out(manual), items: manualItems.slice(0, 200) },
       inFlight: out(inFlight),
     },
+    evidence,
     settlements: {
       owner: settlementOwner,
       account: settlementAccount,
@@ -338,6 +414,51 @@ export function buildRevenueBreakdown({
       toSubaccounts: naira(s.subaccountKobo),
       toSubaccountsCount: s.subaccountCount,
     },
+  };
+}
+
+/* ── Paystack balance ledger: Paystack's own running balance. Groups every
+   movement by Paystack's own label (model_responsible) and checks the chain
+   opening + every movement = closing, using only Paystack's numbers. ── */
+export function summarizeLedger(entries = []) {
+  const rows = entries
+    .filter(isNgn)
+    .slice()
+    .sort((a, b) => (new Date(a.createdAt) - new Date(b.createdAt)) || (Number(a.id) - Number(b.id)));
+  if (!rows.length) return { entries: 0, categories: [], rows: [], opening: null, closing: null };
+
+  const groups = new Map();
+  let inKobo = 0;
+  let outKobo = 0;
+  let chainBreaks = 0;
+  rows.forEach((r, i) => {
+    const d = r.differenceKobo || 0;
+    const label = r.source || "Paystack";
+    const g = groups.get(label) || { label, inKobo: 0, inCount: 0, outKobo: 0, outCount: 0 };
+    if (d >= 0) { g.inKobo += d; g.inCount += 1; inKobo += d; } else { g.outKobo += -d; g.outCount += 1; outKobo += -d; }
+    groups.set(label, g);
+    if (i > 0 && rows[i - 1].balanceKobo + d !== r.balanceKobo) chainBreaks += 1;
+  });
+  const openingKobo = rows[0].balanceKobo - rows[0].differenceKobo;
+  const closingKobo = rows[rows.length - 1].balanceKobo;
+  return {
+    entries: rows.length,
+    firstAt: rows[0].createdAt,
+    lastAt: rows[rows.length - 1].createdAt,
+    opening: naira(openingKobo),
+    closing: naira(closingKobo),
+    totalIn: naira(inKobo),
+    totalOut: naira(outKobo),
+    netKobo: inKobo - outKobo,
+    addsUp: openingKobo + inKobo - outKobo === closingKobo,
+    chainBreaks,
+    categories: [...groups.values()]
+      .sort((a, b) => (b.inKobo + b.outKobo) - (a.inKobo + a.outKobo))
+      .map((g) => ({ label: g.label, in: naira(g.inKobo), inCount: g.inCount, out: naira(g.outKobo), outCount: g.outCount })),
+    rows: rows.slice().reverse().map((r) => ({
+      date: r.createdAt, source: r.source, reason: r.reason, sourceId: r.sourceId ?? "", ledgerId: r.id ?? "",
+      amount: naira(r.differenceKobo), balanceAfter: naira(r.balanceKobo),
+    })),
   };
 }
 
@@ -357,10 +478,11 @@ async function findByChunks(Model, field, values, select) {
 }
 
 async function loadRevenue({ from, to }) {
-  const [txResult, settlementResult, transferResult, availableBalance, withdrawals] = await Promise.all([
+  const [txResult, settlementResult, transferResult, ledgerResult, availableBalance, withdrawals] = await Promise.all([
     getAllPaystackTransactions({ from, to, status: "success" }),
     getAllPaystackSettlements({ from, to }),
     getAllPaystackTransfers({ from, to }),
+    getAllPaystackLedger({ from, to }),
     getAvailableBalance(),
     // Every withdrawal: failed ones still identify their Paystack transfers.
     Withdrawal.find({})
@@ -380,7 +502,7 @@ async function loadRevenue({ from, to }) {
   const plans = await findByChunks(InstallmentPlan, "_id", planIds, "status ticketSubtotal platformFee principalDue");
   const plansById = new Map(plans.map((p) => [String(p._id), p]));
 
-  const breakdown = buildRevenueBreakdown({
+  const { evidence, ...breakdown } = buildRevenueBreakdown({
     transactions: txResult.entries, paymentsByRef, plansById, signupsByRef, withdrawals,
     settlements: settlementResult.entries, transfers: transferResult.entries, availableBalance, from, to,
   });
@@ -389,29 +511,50 @@ async function loadRevenue({ from, to }) {
   if (!txResult.complete) warnings.push(`Paystack payments: ${txResult.error || "not every page loaded"} — collected figures may be incomplete.`);
   if (!settlementResult.complete) warnings.push(`Paystack settlements: ${settlementResult.error || "not every page loaded"} — settlement figures may be incomplete.`);
   if (!transferResult.complete) warnings.push(`Paystack transfers: ${transferResult.error || "not every page loaded"} — transfer figures may be incomplete.`);
+  if (!ledgerResult.complete) warnings.push(`Paystack balance ledger: ${ledgerResult.error || "not every page loaded"} — the reconciliation may be incomplete.`);
 
-  return {
+  const { rows: ledgerRows, netKobo, ...ledger } = summarizeLedger(ledgerResult.entries);
+  // Net movement over the period: the amounts of the ledger rows add up to this.
+  evidence.ledger = { count: ledgerRows.length, totals: { amount: (netKobo || 0) / 100 }, rows: ledgerRows };
+
+  const data = {
     ...breakdown,
+    ledger: { ...ledger, liveBalance: availableBalance == null ? null : Number(availableBalance) },
     historyFrom: effectiveHistoryFrom(from),
     defaultHistoryFrom: PAYSTACK_HISTORY_FROM,
     generatedAt: new Date().toISOString(),
-    complete: txResult.complete && settlementResult.complete && transferResult.complete,
+    complete: txResult.complete && settlementResult.complete && transferResult.complete && ledgerResult.complete,
     warnings,
   };
+  return { data, evidence };
 }
 
 export async function getRevenueBreakdown({ from, to, fresh = false } = {}) {
   const key = `${from || ""}|${to || ""}`;
+  const entry = await loadCached({ from, to, fresh });
+  return { ...entry.data, cached: entry.cached };
+}
+
+/* The records behind one figure, from the same load as the figures shown. */
+export const EVIDENCE_KINDS = ["collected", "paidToOrganizers", "autoSettled", "fromBalance", "ledger"];
+export async function getRevenueEvidence({ from, to, kind }) {
+  const entry = await loadCached({ from, to, fresh: false });
+  return { kind, generatedAt: entry.data.generatedAt, ...(entry.evidence[kind] || { count: 0, totals: {}, rows: [] }) };
+}
+
+async function loadCached({ from, to, fresh }) {
+  const key = `${from || ""}|${to || ""}`;
   const hit = revenueCache.get(key);
-  if (!fresh && hit && Date.now() - hit.at < REVENUE_TTL_MS) return { ...hit.data, cached: true };
+  if (!fresh && hit && Date.now() - hit.at < REVENUE_TTL_MS) return { ...hit, cached: true };
   if (revenueInFlight.has(key)) return revenueInFlight.get(key);
 
   const job = loadRevenue({ from, to })
-    .then((data) => {
+    .then(({ data, evidence }) => {
+      const entry = { at: Date.now(), data, evidence };
       // Only cache a complete picture; a partial one is retried next poll.
-      if (data.complete) revenueCache.set(key, { at: Date.now(), data });
+      if (data.complete) revenueCache.set(key, entry);
       if (revenueCache.size > 50) revenueCache.delete(revenueCache.keys().next().value);
-      return { ...data, cached: false };
+      return { ...entry, cached: false };
     })
     .finally(() => revenueInFlight.delete(key));
   revenueInFlight.set(key, job);

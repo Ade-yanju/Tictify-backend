@@ -176,3 +176,74 @@ test("money linked to Nelson: auto-settlements and balance transfers are kept ap
   assert.equal(r.owner.stillInBalance, 12345.67);
   assert.equal(r.owner.organizerTransfersPaid, 24900);
 });
+
+test("evidence: every figure's records add up to exactly that figure", async () => {
+  const fees = computeFees(5000);
+  const plan = { _id: "P1", status: "PAID", ticketSubtotal: 10000, platformFee: 250 };
+  const r = buildRevenueBreakdown({
+    transactions: [
+      { reference: "T1", status: "success", amountKobo: 532700, feesKobo: 17990, paidAt: "2026-02-01T10:00:00Z" },
+      { reference: "I1", status: "success", amountKobo: 525000, feesKobo: 8875, paidAt: "2026-02-02T10:00:00Z" },
+      { reference: "I2", status: "success", amountKobo: 519050, feesKobo: 8786, paidAt: "2026-02-03T10:00:00Z" },
+      { reference: "X", status: "success", amountKobo: 1, feesKobo: 0, paidAt: "2026-02-04T10:00:00Z" },
+    ],
+    paymentsByRef: new Map([
+      ["T1", { reference: "T1", organizerAmount: 5000, platformFee: fees.platformFee, processingFee: fees.processingFee }],
+      ["I1", { reference: "I1", installmentPlan: "P1", paymentType: "INSTALLMENT", processingFee: 100 }],
+      ["I2", { reference: "I2", installmentPlan: "P1", paymentType: "INSTALLMENT", processingFee: 90.5 }],
+    ]),
+    plansById: new Map([["P1", plan]]),
+    settlements: [
+      { id: 7, status: "success", paidKobo: 100050, settlementDate: "2026-02-05T00:00:00Z" },
+      { id: 8, status: "pending", paidKobo: 999, settlementDate: "2026-02-06T00:00:00Z" },
+    ],
+    transfers: [{ id: 9, reference: "m1", status: "success", amountKobo: 250025, feeKobo: 1000 }, { id: 10, reference: "m2", status: "failed", amountKobo: 5 }],
+    withdrawals: [{ _id: "w1", status: "APPROVED", amount: 10000, approvedAt: "2026-02-10T09:00:00Z" }],
+  });
+  const e = r.evidence;
+  assert.equal(e.collected.count, 4);
+  assert.equal(e.collected.totals.amount, r.headline.totalCollected);
+  assert.equal(e.collected.totals.paystackFee, r.headline.paystackFees);
+  assert.equal(e.collected.totals.tictifyFee, r.headline.tictifyFees);
+  assert.equal(e.collected.totals.ticketRevenue, r.headline.ticketRevenue);
+  // the plan's revenue sits on its final payment only
+  const i2 = e.collected.rows.find((row) => row.reference === "I2");
+  const i1 = e.collected.rows.find((row) => row.reference === "I1");
+  assert.equal(i2.ticketRevenue, 10000);
+  assert.equal(i2.tictifyFee, 250);
+  assert.equal(i1.ticketRevenue, 0);
+  assert.equal(e.collected.rows.find((row) => row.reference === "X").kind, "Not matched to a Tictify record");
+
+  assert.equal(e.autoSettled.totals.amount, r.owner.autoSettled.amount);
+  assert.equal(e.autoSettled.rows.length, 2);           // pending is listed…
+  assert.equal(e.autoSettled.count, 1);                 // …but not counted
+  assert.equal(e.fromBalance.totals.amount, r.owner.fromBalance.amount);
+  assert.equal(e.fromBalance.rows.find((row) => row.reference === "m2").counted, false);
+  assert.equal(e.paidToOrganizers.totals.amount, r.headline.paidToOrganizers);
+  assert.equal(e.paidToOrganizers.rows[0].channel, "Manual (outside Paystack)");
+  // newest first
+  assert.equal(e.collected.rows[0].reference, "X");
+});
+
+test("ledger: grouped by Paystack's own labels and chained from Paystack's running balance", async () => {
+  const { summarizeLedger } = await import("../src/services/paystackRevenue.service.js");
+  const entries = [
+    // Paystack lists newest first; amounts in kobo
+    { id: 4, createdAt: "2026-02-04T10:00:00Z", source: "Transfer", differenceKobo: -250025, balanceKobo: 150000 },
+    { id: 3, createdAt: "2026-02-03T10:00:00Z", source: "Topup", differenceKobo: 300000, balanceKobo: 400025 },
+    { id: 2, createdAt: "2026-02-02T10:00:00Z", source: "Settlement", differenceKobo: -514710, balanceKobo: 100025 },
+    { id: 1, createdAt: "2026-02-01T10:00:00Z", source: "Transaction", differenceKobo: 514710, balanceKobo: 614735 },
+  ];
+  const l = summarizeLedger(entries);
+  assert.equal(l.opening, 1000.25);
+  assert.equal(l.closing, 1500);
+  assert.equal(l.totalIn, 8147.1);
+  assert.equal(l.totalOut, 7647.35);
+  assert.equal(l.addsUp, true);
+  assert.equal(l.chainBreaks, 0);
+  assert.deepEqual(l.categories.find((g) => g.label === "Topup"), { label: "Topup", in: 3000, inCount: 1, out: 0, outCount: 0 });
+  assert.equal(l.rows[0].ledgerId, 4);
+  // a gap in Paystack's chain is reported, never smoothed over
+  const broken = summarizeLedger([{ ...entries[0], balanceKobo: 150001 }, ...entries.slice(1)]);
+  assert.equal(broken.chainBreaks, 1);
+});
