@@ -1,0 +1,346 @@
+/* =====================================================
+   PAYSTACK REVENUE — exact, reconciled money figures
+   -----------------------------------------------------
+   Money IN comes from Paystack itself (every successful payment, with the
+   fee Paystack actually took). Each payment is matched by reference to the
+   Tictify record that explains it, which supplies the Tictify fee and the
+   ticket revenue. Everything is summed as integer kobo, and the parts are
+   built so they always add back up to exactly what Paystack collected:
+
+     collected = ticket revenue + Tictify fee + processing fees charged
+               + installment deposits held + affiliate memberships
+               + unmatched payments + difference vs Tictify records
+
+   Money OUT to organizers comes from Tictify's withdrawals (Paystack AND
+   manual payouts). Settlements come from Paystack's settlement records.
+===================================================== */
+import Payment from "../models/Payment.js";
+import InstallmentPlan from "../models/InstallmentPlan.js";
+import AffiliateSignup from "../models/AffiliateSignup.js";
+import Withdrawal from "../models/Withdrawal.js";
+import {
+  getAllPaystackTransactions,
+  getAllPaystackSettlements,
+  effectiveHistoryFrom,
+  koboToNaira,
+  PAYSTACK_HISTORY_FROM,
+} from "./paystack.service.js";
+import { hasPaystackPayout, isManualPayout, isPaidOut } from "../utils/withdrawalStatus.js";
+
+export const SETTLEMENT_OWNER = process.env.PAYSTACK_SETTLEMENT_OWNER || "Nelson";
+export const SETTLEMENT_ACCOUNT = process.env.PAYSTACK_SETTLEMENT_ACCOUNT || "Moniepoint";
+
+/* Naira stored in Mongo → integer kobo. */
+const k = (naira) => {
+  const n = Number(naira);
+  return Number.isFinite(n) ? Math.round(n * 100) : 0;
+};
+const naira = koboToNaira;
+const isNgn = (row) => !row?.currency || row.currency === "NGN";
+const txKobo = (tx) => (tx.amountKobo != null ? tx.amountKobo : k(tx.amount));
+const txFeeKobo = (tx) => (tx.feesKobo != null ? tx.feesKobo : k(tx.fees));
+
+function inRange(dateValue, from, to) {
+  if (!dateValue) return false;
+  const t = new Date(dateValue).getTime();
+  if (Number.isNaN(t)) return false;
+  if (from && t < new Date(from).getTime()) return false;
+  if (to && t > new Date(to).getTime()) return false;
+  return true;
+}
+
+/* When the money left for a paid-out withdrawal. */
+export function withdrawalPaidDate(w) {
+  return w.paidAt || w.approvedAt || w.updatedAt || w.createdAt || null;
+}
+
+/* ── Pure arithmetic (no I/O) — unit tested ── */
+export function buildRevenueBreakdown({
+  transactions = [],
+  paymentsByRef = new Map(),
+  plansById = new Map(),
+  signupsByRef = new Map(),
+  withdrawals = [],
+  settlements = [],
+  from,
+  to,
+  settlementOwner = SETTLEMENT_OWNER,
+  settlementAccount = SETTLEMENT_ACCOUNT,
+}) {
+  const c = {
+    grossKobo: 0, count: 0, paystackFeeKobo: 0,
+    ticketKobo: 0, tictifyKobo: 0, processingKobo: 0,
+    heldKobo: 0, membershipKobo: 0, unmatchedKobo: 0, differenceKobo: 0,
+    ticketTxFeeKobo: 0, membershipCount: 0, unmatchedCount: 0, recoveredCount: 0,
+    ticketOrders: 0, otherCurrency: 0,
+  };
+  const unmatched = [];
+  const planPrincipal = new Map();
+
+  for (const tx of transactions) {
+    if (String(tx.status || "success").toLowerCase() !== "success") continue;
+    if (!isNgn(tx)) { c.otherCurrency += 1; continue; }
+    const amount = txKobo(tx);
+    const fee = txFeeKobo(tx);
+    c.grossKobo += amount;
+    c.paystackFeeKobo += fee;
+    c.count += 1;
+
+    const payment = paymentsByRef.get(String(tx.reference));
+    if (payment && (payment.paymentType === "INSTALLMENT" || payment.installmentPlan)) {
+      // Each installment = principal (toward ticket + Tictify fee) + its processing fee.
+      const processing = Math.min(k(payment.processingFee), amount);
+      c.processingKobo += processing;
+      c.ticketTxFeeKobo += fee;
+      const planId = String(payment.installmentPlan || `payment:${payment.reference}`);
+      planPrincipal.set(planId, (planPrincipal.get(planId) || 0) + (amount - processing));
+      continue;
+    }
+    if (payment) {
+      const ticket = k(payment.organizerAmount);
+      const tictify = k(payment.platformFee);
+      const processing = k(payment.processingFee);
+      c.ticketKobo += ticket;
+      c.tictifyKobo += tictify;
+      c.processingKobo += processing;
+      c.differenceKobo += amount - (ticket + tictify + processing);
+      c.ticketTxFeeKobo += fee;
+      c.ticketOrders += 1;
+      // Recovered from Paystack metadata when the order record was missing:
+      // the whole payment was booked as ticket revenue, with no fee split.
+      if (!tictify && !processing && ticket === amount) c.recoveredCount += 1;
+      continue;
+    }
+    if (signupsByRef.has(String(tx.reference))) {
+      c.membershipKobo += amount;
+      c.membershipCount += 1;
+      continue;
+    }
+    c.unmatchedKobo += amount;
+    c.unmatchedCount += 1;
+    if (unmatched.length < 50) {
+      unmatched.push({
+        reference: tx.reference, amount: naira(amount), paystackFee: naira(fee),
+        customerEmail: tx.customerEmail || "", paidAt: tx.paidAt || tx.createdAt || null,
+      });
+    }
+  }
+
+  // Installment plans: a plan fully paid inside the range is ticket revenue +
+  // Tictify fee; anything else is a deposit Tictify is still holding.
+  let completedPlans = 0;
+  let heldPlans = 0;
+  for (const [planId, principal] of planPrincipal) {
+    const plan = plansById.get(planId);
+    const split = plan ? k(plan.ticketSubtotal) + k(plan.platformFee) : -1;
+    if (plan && plan.status === "PAID" && principal === split) {
+      c.ticketKobo += k(plan.ticketSubtotal);
+      c.tictifyKobo += k(plan.platformFee);
+      completedPlans += 1;
+    } else {
+      c.heldKobo += principal;
+      heldPlans += 1;
+    }
+  }
+
+  // ── Withdrawals paid to organizers (Paystack + manual) ──
+  const bucket = () => ({ count: 0, toBankKobo: 0, walletKobo: 0, feesKobo: 0 });
+  const viaPaystack = bucket();
+  const manual = bucket();
+  const inFlight = bucket();
+  const manualItems = [];
+  for (const w of withdrawals) {
+    const toBank = k(w.netAmount ?? w.amount);
+    if (isPaidOut(w)) {
+      if (!inRange(withdrawalPaidDate(w), from, to)) continue;
+      const target = isManualPayout(w) ? manual : viaPaystack;
+      target.count += 1;
+      target.toBankKobo += toBank;
+      target.walletKobo += k(w.amount);
+      target.feesKobo += k(w.transferFee);
+      if (target === manual) {
+        manualItems.push({
+          id: String(w._id),
+          organizer: w.organizer?.name || "Organizer",
+          organizerEmail: w.organizer?.email || "",
+          amountToBank: naira(toBank),
+          walletDebited: naira(k(w.amount)),
+          fee: naira(k(w.transferFee)),
+          bankName: w.bankDetails?.bankName || "",
+          accountLast4: String(w.bankDetails?.accountNumber || "").slice(-4),
+          storedStatus: w.status,
+          paidAt: withdrawalPaidDate(w),
+        });
+      }
+    } else if (["PENDING", "PROCESSING"].includes(w.status) || (w.status === "APPROVED" && hasPaystackPayout(w))) {
+      if (!inRange(w.createdAt, from, to)) continue;
+      inFlight.count += 1;
+      inFlight.toBankKobo += toBank;
+      inFlight.walletKobo += k(w.amount);
+    }
+  }
+  manualItems.sort((a, b) => new Date(b.paidAt) - new Date(a.paidAt));
+
+  // ── Settlements to the business settlement account ──
+  const s = { settledKobo: 0, settledCount: 0, pendingKobo: 0, pendingCount: 0, failedKobo: 0, failedCount: 0, feesKobo: 0, subaccountKobo: 0, subaccountCount: 0 };
+  for (const st of settlements) {
+    if (!isNgn(st)) continue;
+    if (st.subaccountCode) { s.subaccountKobo += st.paidKobo || 0; s.subaccountCount += 1; continue; }
+    const status = String(st.status || "").toLowerCase();
+    if (status === "success" || status === "successful" || status === "settled" || status === "paid") {
+      s.settledKobo += st.paidKobo || 0;
+      s.settledCount += 1;
+      s.feesKobo += st.feesKobo || 0;
+    } else if (status === "failed" || status === "reversed") {
+      s.failedKobo += st.paidKobo || 0;
+      s.failedCount += 1;
+    } else {
+      s.pendingKobo += st.paidKobo || 0;
+      s.pendingCount += 1;
+    }
+  }
+
+  const out = (b) => ({ count: b.count, amountToBank: naira(b.toBankKobo), walletDebited: naira(b.walletKobo), fees: naira(b.feesKobo) });
+  const paidToBankKobo = viaPaystack.toBankKobo + manual.toBankKobo;
+
+  return {
+    range: { from: from || null, to: to || null },
+    headline: {
+      totalCollected: naira(c.grossKobo),
+      paystackFees: naira(c.paystackFeeKobo),
+      tictifyFees: naira(c.tictifyKobo),
+      ticketRevenue: naira(c.ticketKobo),
+      paidToOrganizers: naira(paidToBankKobo),
+      settledToOwner: naira(s.settledKobo),
+    },
+    collected: {
+      total: naira(c.grossKobo),
+      payments: c.count,
+      ticketOrders: c.ticketOrders,
+      parts: {
+        ticketRevenue: naira(c.ticketKobo),
+        tictifyFee: naira(c.tictifyKobo),
+        processingFeesCharged: naira(c.processingKobo),
+        installmentDepositsHeld: naira(c.heldKobo),
+        affiliateMemberships: naira(c.membershipKobo),
+        unmatched: naira(c.unmatchedKobo),
+        differenceVsRecords: naira(c.differenceKobo),
+      },
+      // The identity holds exactly in kobo; exposed so the UI can prove it.
+      partsAddUp: c.grossKobo === c.ticketKobo + c.tictifyKobo + c.processingKobo + c.heldKobo
+        + c.membershipKobo + c.unmatchedKobo + c.differenceKobo,
+      completedInstallmentPlans: completedPlans,
+      installmentPlansHeld: heldPlans,
+      affiliateMembershipCount: c.membershipCount,
+      unmatchedCount: c.unmatchedCount,
+      unmatchedPayments: unmatched,
+      recoveredOrders: c.recoveredCount,
+      otherCurrencyPayments: c.otherCurrency,
+    },
+    paystackFees: {
+      total: naira(c.paystackFeeKobo),
+      onTicketPayments: naira(c.ticketTxFeeKobo),
+      // What guests paid as "processing fee" minus what Paystack actually took
+      // on those same payments: positive = Tictify kept the difference.
+      processingFeeMargin: naira(c.processingKobo - c.ticketTxFeeKobo),
+    },
+    withdrawals: {
+      paidToBank: naira(paidToBankKobo),
+      paidCount: viaPaystack.count + manual.count,
+      viaPaystack: out(viaPaystack),
+      manual: { ...out(manual), items: manualItems.slice(0, 200) },
+      inFlight: out(inFlight),
+    },
+    settlements: {
+      owner: settlementOwner,
+      account: settlementAccount,
+      settled: naira(s.settledKobo),
+      settledCount: s.settledCount,
+      pending: naira(s.pendingKobo),
+      pendingCount: s.pendingCount,
+      failed: naira(s.failedKobo),
+      failedCount: s.failedCount,
+      fees: naira(s.feesKobo),
+      toSubaccounts: naira(s.subaccountKobo),
+      toSubaccountsCount: s.subaccountCount,
+    },
+  };
+}
+
+/* ── I/O: load everything for a range, with a short cache so the page can
+   poll for live figures without hammering Paystack or MongoDB. ── */
+const REVENUE_TTL_MS = 20 * 1000;
+const revenueCache = new Map(); // key -> { at, data }
+const revenueInFlight = new Map(); // key -> Promise
+
+async function findByChunks(Model, field, values, select) {
+  const out = [];
+  for (let i = 0; i < values.length; i += 1000) {
+    const chunk = values.slice(i, i + 1000);
+    if (chunk.length) out.push(...(await Model.find({ [field]: { $in: chunk } }).select(select).lean()));
+  }
+  return out;
+}
+
+async function loadRevenue({ from, to }) {
+  const [txResult, settlementResult, withdrawals] = await Promise.all([
+    getAllPaystackTransactions({ from, to, status: "success" }),
+    getAllPaystackSettlements({ from, to }),
+    Withdrawal.find({ status: { $in: ["APPROVED", "PAID", "SUCCESS", "PENDING", "PROCESSING"] } })
+      .select("organizer amount netAmount transferFee status bankDetails paystackReference paystackTransferCode paidAt approvedAt createdAt updatedAt")
+      .populate("organizer", "name email")
+      .lean(),
+  ]);
+
+  const refs = [...new Set(txResult.entries.map((tx) => String(tx.reference || "")).filter(Boolean))];
+  const payments = await findByChunks(Payment, "reference", refs,
+    "reference organizerAmount platformFee processingFee amount paymentType installmentPlan status");
+  const paymentsByRef = new Map(payments.map((p) => [String(p.reference), p]));
+  const matched = new Set(payments.map((p) => String(p.reference)));
+  const signups = await findByChunks(AffiliateSignup, "reference", refs.filter((r) => !matched.has(r)), "reference amount status");
+  const signupsByRef = new Map(signups.map((s) => [String(s.reference), s]));
+  const planIds = [...new Set(payments.map((p) => p.installmentPlan && String(p.installmentPlan)).filter(Boolean))];
+  const plans = await findByChunks(InstallmentPlan, "_id", planIds, "status ticketSubtotal platformFee principalDue");
+  const plansById = new Map(plans.map((p) => [String(p._id), p]));
+
+  const breakdown = buildRevenueBreakdown({
+    transactions: txResult.entries, paymentsByRef, plansById, signupsByRef, withdrawals,
+    settlements: settlementResult.entries, from, to,
+  });
+
+  const warnings = [];
+  if (!txResult.complete) warnings.push(`Paystack payments: ${txResult.error || "not every page loaded"} — collected figures may be incomplete.`);
+  if (!settlementResult.complete) warnings.push(`Paystack settlements: ${settlementResult.error || "not every page loaded"} — settlement figures may be incomplete.`);
+
+  return {
+    ...breakdown,
+    historyFrom: effectiveHistoryFrom(from),
+    defaultHistoryFrom: PAYSTACK_HISTORY_FROM,
+    generatedAt: new Date().toISOString(),
+    complete: txResult.complete && settlementResult.complete,
+    warnings,
+  };
+}
+
+export async function getRevenueBreakdown({ from, to, fresh = false } = {}) {
+  const key = `${from || ""}|${to || ""}`;
+  const hit = revenueCache.get(key);
+  if (!fresh && hit && Date.now() - hit.at < REVENUE_TTL_MS) return { ...hit.data, cached: true };
+  if (revenueInFlight.has(key)) return revenueInFlight.get(key);
+
+  const job = loadRevenue({ from, to })
+    .then((data) => {
+      // Only cache a complete picture; a partial one is retried next poll.
+      if (data.complete) revenueCache.set(key, { at: Date.now(), data });
+      if (revenueCache.size > 50) revenueCache.delete(revenueCache.keys().next().value);
+      return { ...data, cached: false };
+    })
+    .finally(() => revenueInFlight.delete(key));
+  revenueInFlight.set(key, job);
+  return job;
+}
+
+/* Call after a payment/payout webhook so the next poll is fresh. */
+export function invalidateRevenueCache() {
+  revenueCache.clear();
+}

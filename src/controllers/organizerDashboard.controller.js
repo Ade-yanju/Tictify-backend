@@ -3,6 +3,7 @@ import Payment from "../models/Payment.js";
 import Wallet from "../models/Wallet.js";
 import User from "../models/User.js";
 import Withdrawal from "../models/Withdrawal.js";
+import { withdrawalDisplayStatus } from "../utils/withdrawalStatus.js";
 import mongoose from "mongoose";
 
 const TIME_ZONE = "Africa/Lagos";
@@ -107,7 +108,7 @@ export const organizerDashboard = async (req, res) => {
           .limit(80)
           .lean(),
         Withdrawal.find({ organizer: organizerId })
-          .select("amount transferFee netAmount status bankDetails.bankName bankDetails.accountNumber createdAt updatedAt paidAt")
+          .select("amount transferFee netAmount status bankDetails.bankName bankDetails.accountNumber createdAt updatedAt paidAt paystackReference paystackTransferCode")
           .sort({ createdAt: -1 })
           .limit(80)
           .lean(),
@@ -195,7 +196,7 @@ export const organizerDashboard = async (req, res) => {
           createdAt: payment.createdAt,
         })),
       ...recentWithdrawals.map((withdrawal) => {
-        const status = withdrawal.status === "APPROVED" ? "PROCESSING" : withdrawal.status === "PAID" ? "SUCCESS" : withdrawal.status;
+        const status = withdrawalDisplayStatus(withdrawal);
         const returned = ["FAILED", "REJECTED", "EXPIRED"].includes(status);
         const bank = withdrawal.bankDetails || {};
         return {

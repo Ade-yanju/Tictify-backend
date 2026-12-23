@@ -5,7 +5,7 @@ import { adminOnly } from "../middlewares/admin.middleware.js";
 import { adminDashboard } from "../controllers/admin.dashboard.controller.js";
 import { adminAnalytics, adminFinance, adminReconcilePending } from "../controllers/admin.analytics.controller.js";
 import { adminDailyReport } from "../controllers/admin.dailyReport.controller.js";
-import { adminPaystackActivity, adminPaystackSummary } from "../controllers/admin.paystack.controller.js";
+import { adminPaystackActivity, adminPaystackRevenue, adminPaystackSummary } from "../controllers/admin.paystack.controller.js";
 import {
   adminListAds,
   adminCreateAd,
@@ -44,6 +44,7 @@ router.get("/finance", authenticate, adminOnly, adminFinance);
 router.get("/daily-report", authenticate, adminOnly, adminDailyReport);
 router.get("/paystack-activity", authenticate, adminOnly, adminPaystackActivity);
 router.get("/paystack-activity/summary", authenticate, adminOnly, adminPaystackSummary);
+router.get("/paystack-activity/revenue", authenticate, adminOnly, adminPaystackRevenue);
 
 /* ================= ADS (pop-up adverts) ================= */
 router.get("/ads", authenticate, adminOnly, adminListAds);

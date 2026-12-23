@@ -14,13 +14,16 @@ import {
 import { sendEmail } from "../services/email.service.js";
 import User from "../models/User.js";
 import { createNotification } from "../services/notification.service.js";
+import { IN_FLIGHT_WITHDRAWAL_FILTER, withdrawalDisplayStatus } from "../utils/withdrawalStatus.js";
 
 const MIN_WITHDRAWAL = 500; // ₦
 const MAX_WITHDRAWAL = 5_000_000; // ₦ sanity ceiling per request
 const PAYOUT_RETRY_DELAY_MS = 10 * 60 * 1000;
 
-function canonicalWithdrawalStatus(status) {
-  return status === "APPROVED" ? "PROCESSING" : status === "PAID" ? "SUCCESS" : status;
+/* Legacy APPROVED/PAID mapped to today's vocabulary. A manual payout
+   (APPROVED with no Paystack reference) is SUCCESS, not PROCESSING. */
+function canonicalWithdrawalStatus(withdrawal) {
+  return withdrawalDisplayStatus(withdrawal);
 }
 
 function isLagosWeekend() {
@@ -39,7 +42,7 @@ function queuedWithdrawalMessage() {
 }
 
 function organizerStatusMessage(withdrawal) {
-  const status = canonicalWithdrawalStatus(withdrawal?.status);
+  const status = canonicalWithdrawalStatus(withdrawal);
   switch (status) {
     case "SUCCESS":
       return "Your withdrawal has been completed and sent to your bank.";
@@ -73,7 +76,7 @@ function notifyWithdrawal(withdrawal, status, title, message) {
 function organizerWithdrawalView(withdrawal) {
   return {
     id: String(withdrawal._id),
-    status: canonicalWithdrawalStatus(withdrawal.status),
+    status: canonicalWithdrawalStatus(withdrawal),
     amount: withdrawal.amount,
     transferFee: withdrawal.transferFee || 0,
     netAmount: withdrawal.netAmount ?? withdrawal.amount,
@@ -174,9 +177,11 @@ export const requestWithdrawal = async (req, res) => {
     }
 
     /* ── 3. One pending request at a time ── */
+    // A manually paid legacy withdrawal (APPROVED, no Paystack reference) is
+    // finished and must not block a new request forever.
     const pending = await Withdrawal.findOne({
       organizer: userId,
-      status: { $in: ["PENDING", "PROCESSING", "APPROVED"] },
+      ...IN_FLIGHT_WITHDRAWAL_FILTER,
     });
     if (pending) {
       return res.status(409).json({

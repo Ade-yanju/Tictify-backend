@@ -16,6 +16,7 @@ import {
   sendText,
 } from "../services/whatsapp.service.js";
 import { isEventSalesOrganizer } from "../services/eventCohost.service.js";
+import { invalidateRevenueCache } from "../services/paystackRevenue.service.js";
 import {
   processInstallmentPayment,
   emailInstallmentPlanUpdate,
@@ -227,6 +228,9 @@ export const handlePaymentWebhook = async (req, res) => {
     }
 
     const payload = JSON.parse(req.body.toString());
+    // Money moved (payment, payout or settlement): the admin revenue figures
+    // must not serve a cached total on their next live refresh.
+    invalidateRevenueCache();
 
     /* ── TRANSFER EVENTS (payouts are async — the final verdict
        arrives here, possibly minutes after the API call) ── */

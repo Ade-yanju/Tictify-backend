@@ -3,6 +3,7 @@ import Ticket from "../models/Ticket.js";
 import Event from "../models/Event.js";
 import Payment from "../models/Payment.js";
 import { getPaystackAccountSnapshot } from "../services/paystack.service.js";
+import { PAID_OUT_WITHDRAWAL_FILTER } from "../utils/withdrawalStatus.js";
 
 export const adminAnalytics = async (req, res) => {
   try {
@@ -212,7 +213,7 @@ export const adminFinance = async (req, res) => {
           { $group: { _id: null, total: { $sum: "$amount" }, count: { $sum: 1 } } },
         ]),
         Withdrawal.aggregate([
-          { $match: { status: { $in: ["PAID", "APPROVED"] } } },
+          { $match: PAID_OUT_WITHDRAWAL_FILTER },
           { $group: {
               _id: null,
               fees: { $sum: { $ifNull: ["$transferFee", 0] } },
@@ -225,7 +226,7 @@ export const adminFinance = async (req, res) => {
         ]),
         getPaystackAccountSnapshot(),
         Withdrawal.find({
-          status: { $in: ["APPROVED", "PAID", "FAILED"] },
+          status: { $in: ["APPROVED", "PAID", "SUCCESS", "FAILED"] },
         })
           .sort({ updatedAt: -1 })
           .limit(8)

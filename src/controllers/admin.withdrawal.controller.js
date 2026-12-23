@@ -3,6 +3,7 @@ import Wallet from "../models/Wallet.js";
 import WalletTransaction from "../models/WalletTransaction.js";
 import mongoose from "mongoose";
 import { createNotification } from "../services/notification.service.js";
+import { payoutChannel, withdrawalDisplayStatus } from "../utils/withdrawalStatus.js";
 
 
 /* ================= GET ALL WITHDRAWALS ================= */
@@ -13,7 +14,12 @@ export const getAllWithdrawals = async (req, res) => {
       .populate("processedBy", "name email")
       .sort("-createdAt");
 
-    res.json(withdrawals.map((withdrawal) => { const item = withdrawal.toObject(); item.status = item.status === "APPROVED" ? "PROCESSING" : item.status === "PAID" ? "SUCCESS" : item.status; return item; }));
+    res.json(withdrawals.map((withdrawal) => {
+      const item = withdrawal.toObject();
+      item.payoutChannel = payoutChannel(item); // "MANUAL" | "PAYSTACK" | null
+      item.status = withdrawalDisplayStatus(item);
+      return item;
+    }));
   } catch (err) {
     console.error("ADMIN WITHDRAWALS ERROR:", err);
     res.status(500).json({ message: "Failed to load withdrawals" });

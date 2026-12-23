@@ -5,6 +5,7 @@ import {
   getPaystackTransfersByIds,
   getPaystackTransactions,
   getPaystackTransfers,
+  getPaystackSettlements,
   getAllPaystackTransfers,
   getPaystackTransactionTotals,
   koboToNaira,
@@ -13,6 +14,8 @@ import {
   PAYSTACK_HISTORY_FROM,
   PAYSTACK_MAX_LOOKBACK_DAYS,
 } from "../services/paystack.service.js";
+import { getRevenueBreakdown, SETTLEMENT_ACCOUNT, SETTLEMENT_OWNER } from "../services/paystackRevenue.service.js";
+import { payoutChannel, withdrawalDisplayStatus } from "../utils/withdrawalStatus.js";
 
 /* Paystack's list API only reaches back 1095 days. When the account (or the
    admin's chosen start) is older than that, say so instead of implying the
@@ -63,7 +66,8 @@ function withdrawalSummary(withdrawal) {
   if (!withdrawal) return null;
   return {
     id: withdrawal._id,
-    status: withdrawal.status === "APPROVED" ? "PROCESSING" : withdrawal.status === "PAID" ? "SUCCESS" : withdrawal.status,
+    status: withdrawalDisplayStatus(withdrawal),
+    payoutChannel: payoutChannel(withdrawal),
     requestedAmount: Number(withdrawal.amount || 0),
     amountToBank: Number(withdrawal.netAmount ?? withdrawal.amount ?? 0),
     transferFee: Number(withdrawal.transferFee || 0),
@@ -148,7 +152,16 @@ function attributeTransfer(references, byReference) {
   return NELSON_ATTRIBUTION();
 }
 
+const SETTLEMENT_ATTRIBUTION = () => ({
+  origin: "SETTLEMENT",
+  originLabel: `Settlement → ${SETTLEMENT_OWNER}`,
+  tag: `Paid out to the ${SETTLEMENT_ACCOUNT} settlement account linked to ${SETTLEMENT_OWNER}`,
+  initiatedFrom: "Paystack settlement",
+  withdrawal: null,
+});
+
 function attributeLedger(entry, transfer, byReference) {
+  if (/settle/i.test(String(entry.source)) || /settle/i.test(String(entry.reason))) return SETTLEMENT_ATTRIBUTION();
   const isTransfer = String(entry.source).toLowerCase() === "transfer";
   if (isTransfer) {
     const references = [entry.sourceId, transfer?.id, transfer?.reference, transfer?.transfer_code];
@@ -188,7 +201,7 @@ function providerFailure(res, result, availableBalance = null) {
 
 /* GET /api/admin/paystack-activity?view=ledger|transactions|transfers */
 export const adminPaystackActivity = async (req, res) => {
-  const view = ["ledger", "transactions", "transfers"].includes(req.query.view) ? req.query.view : "ledger";
+  const view = ["ledger", "transactions", "transfers", "settlements"].includes(req.query.view) ? req.query.view : "ledger";
   const query = readQuery(req);
 
   try {
@@ -196,6 +209,18 @@ export const adminPaystackActivity = async (req, res) => {
       const [result, availableBalance] = await Promise.all([getPaystackTransactions(query), getAvailableBalance()]);
       if (result.error && !result.entries.length) return providerFailure(res, result, availableBalance);
       return res.json({ view, configured: result.configured, availableBalance, entries: result.entries, meta: result.meta, fetchedAt: result.fetchedAt, ...historyWindow(query.from), warning: result.error || null });
+    }
+
+    if (view === "settlements") {
+      const [result, availableBalance] = await Promise.all([getPaystackSettlements(query), getAvailableBalance()]);
+      if (result.error && !result.entries.length) return providerFailure(res, result, availableBalance);
+      const entries = result.entries.map((settlement) => ({
+        ...settlement,
+        ...(settlement.subaccountCode
+          ? { origin: "SUBACCOUNT", originLabel: settlement.subaccountName || settlement.subaccountCode, tag: "Settled to a subaccount", initiatedFrom: "Paystack settlement", withdrawal: null }
+          : SETTLEMENT_ATTRIBUTION()),
+      }));
+      return res.json({ view, configured: result.configured, availableBalance, entries, meta: result.meta, fetchedAt: result.fetchedAt, ...historyWindow(query.from), warning: result.error || null, unlinkedOwner: UNLINKED_TRANSFER_OWNER, settlementOwner: SETTLEMENT_OWNER, settlementAccount: SETTLEMENT_ACCOUNT });
     }
 
     if (view === "transfers") {
@@ -321,7 +346,7 @@ export function summarizeTransfers(transfers, byReference) {
    vs. transfers attributed to the unlinked owner (Nelson). Cached briefly
    because it can take many provider calls. */
 let summaryCache = { at: 0, data: null };
-const SUMMARY_TTL_MS = 5 * 60 * 1000;
+const SUMMARY_TTL_MS = 30 * 1000; // live figures: the page polls
 
 export const adminPaystackSummary = async (req, res) => {
   try {
@@ -361,5 +386,20 @@ export const adminPaystackSummary = async (req, res) => {
   } catch (error) {
     console.error("ADMIN PAYSTACK SUMMARY ERROR:", error);
     return res.status(500).json({ message: "Unable to build Paystack summary" });
+  }
+};
+
+/* GET /api/admin/paystack-activity/revenue?from=&to=&refresh=1
+   Exact, reconciled money figures for the range (default 1 Jan 2026 → now):
+   collected, Paystack fee, Tictify fee, ticket revenue, paid to organizers
+   (Paystack + manual) and settlements to the owner's settlement account. */
+export const adminPaystackRevenue = async (req, res) => {
+  try {
+    const { from, to } = readQuery(req);
+    const data = await getRevenueBreakdown({ from, to, fresh: req.query.refresh === "1" });
+    return res.json(data);
+  } catch (error) {
+    console.error("ADMIN PAYSTACK REVENUE ERROR:", error);
+    return res.status(500).json({ message: "Unable to build the revenue breakdown" });
   }
 };

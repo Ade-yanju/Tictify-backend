@@ -266,21 +266,95 @@ export async function getPaystackTransfers({ page = 1, perPage = 25, from, to } 
 }
 
 /* Walks every transfer page (bounded) for all-time payout accountability. */
-export async function getAllPaystackTransfers({ maxPages = 1000 } = {}) {
+/* Walk every page of a Paystack list (100 per page) inside the history
+   window. "complete" is only true when the last page was reached, so a
+   partial walk is never mistaken for the full figure. A record that moves
+   between pages while walking is listed once (deduped by id). */
+async function walkPaystackList(path, { query = {}, normalize, label, maxPages = 1000 }) {
   if (!paystackConfigured) return { entries: [], complete: false, error: "Paystack is not configured" };
   const entries = [];
+  const seen = new Set();
   try {
     for (let page = 1; page <= maxPages; page += 1) {
-      const body = await paystackGet("/transfer", { perPage: 100, page, ...dateQuery() });
+      const body = await paystackGet(path, { perPage: 100, page, ...query });
       const rows = body.data || [];
-      entries.push(...rows.map(normalizeTransfer));
+      for (const row of rows) {
+        const key = row?.id ?? row?.reference;
+        if (key != null && seen.has(String(key))) continue;
+        if (key != null) seen.add(String(key));
+        entries.push(normalize(row));
+      }
       const pageCount = Number(body.meta?.pageCount || 0);
-      if (!rows.length || (pageCount && page >= pageCount)) return { entries, complete: true, error: null };
+      if (!rows.length || (pageCount && page >= pageCount) || (!pageCount && rows.length < 100)) {
+        return { entries, complete: true, error: null, fetchedAt: new Date().toISOString() };
+      }
     }
-    return { entries, complete: false, error: `Stopped after ${maxPages * 100} transfers` };
+    return { entries, complete: false, error: `Stopped after ${maxPages * 100} ${label}` };
   } catch (error) {
-    return { entries, complete: false, error: error.message || "Paystack transfers unavailable" };
+    return { entries, complete: false, error: error.message || `Paystack ${label} unavailable` };
   }
+}
+
+export async function getAllPaystackTransfers({ from, to, maxPages = 1000 } = {}) {
+  return walkPaystackList("/transfer", { query: dateQuery({ from, to }), normalize: normalizeTransfer, label: "transfers", maxPages });
+}
+
+/* Every customer payment in the window (default: successful only). */
+export async function getAllPaystackTransactions({ from, to, status = "success", maxPages = 1000 } = {}) {
+  return walkPaystackList("/transaction", {
+    query: { ...dateQuery({ from, to }), ...(status ? { status } : {}) },
+    normalize: normalizeTransaction,
+    label: "transactions",
+    maxPages,
+  });
+}
+
+/* ── Settlements: Paystack paying the balance out to the business's own
+   settlement bank account (not a transfer). Amounts are kobo. When Paystack
+   sends effective_amount (after refunds/chargebacks deducted) that is what
+   reached the bank; otherwise total_amount. ── */
+function normalizeSettlement(settlement = {}) {
+  const totalKobo = toKobo(settlement.total_amount);
+  const effective = settlement.effective_amount;
+  const paidKobo = effective != null && effective !== "" ? toKobo(effective) : totalKobo;
+  const subaccount = settlement.subaccount && typeof settlement.subaccount === "object"
+    ? settlement.subaccount
+    : null;
+  return {
+    id: settlement.id,
+    status: String(settlement.status || "").toLowerCase(),
+    currency: settlement.currency || "NGN",
+    paidKobo,
+    totalKobo,
+    feesKobo: toKobo(settlement.total_fees),
+    processedKobo: toKobo(settlement.total_processed),
+    deductionsKobo: toKobo(settlement.deductions),
+    amount: koboToNaira(paidKobo),
+    totalAmount: koboToNaira(totalKobo),
+    fees: koboToNaira(settlement.total_fees),
+    processed: koboToNaira(settlement.total_processed),
+    deductions: koboToNaira(settlement.deductions),
+    settlementDate: settlement.settlement_date || settlement.settlementDate || null,
+    createdAt: settlement.createdAt || settlement.created_at || null,
+    settledBy: settlement.settled_by || null,
+    subaccountCode: subaccount?.subaccount_code || (typeof settlement.subaccount === "string" ? settlement.subaccount : ""),
+    subaccountName: subaccount?.business_name || "",
+  };
+}
+
+export async function getPaystackSettlements({ page = 1, perPage = 25, from, to } = {}) {
+  const empty = { configured: paystackConfigured, entries: [], meta: { total: 0, page, perPage, pageCount: 0 }, error: null };
+  if (!paystackConfigured) return { ...empty, error: "Paystack is not configured" };
+  try {
+    const body = await paystackGet("/settlement", { perPage, page, ...dateQuery({ from, to }) });
+    return { ...empty, entries: (body.data || []).map(normalizeSettlement), meta: body.meta || empty.meta, fetchedAt: new Date().toISOString() };
+  } catch (error) {
+    return { ...empty, error: error.message || "Paystack settlements unavailable" };
+  }
+}
+
+export async function getAllPaystackSettlements({ from, to, maxPages = 200 } = {}) {
+  return walkPaystackList("/settlement", { query: dateQuery({ from, to }), normalize: normalizeSettlement, label: "settlements", maxPages });
 }
 
 /* All-time collection totals straight from Paystack. */
