@@ -5,6 +5,8 @@ import Payment from "../models/Payment.js";
 import { computeAvailability } from "../utils/availability.js";
 import { findEventByIdOrSlug } from "../utils/resolveEvent.js";
 import { reconcileEventSold } from "../services/soldReconcile.service.js";
+import mongoose from "mongoose";
+import { getOrganizersMoney, getOrganizerMoneyRecords } from "../services/organizerMoney.service.js";
 
 export const getAdminOrganizers = async (req, res) => {
   try {
@@ -49,6 +51,7 @@ export const getAdminOrganizers = async (req, res) => {
       ]),
     ]);
 
+    const moneyByOrg = await getOrganizersMoney(organizers.map((o) => o._id));
     const salesByOrg = new Map(salesRows.map((r) => [String(r._id), r]));
     const eventsByOrg = new Map(eventRows.map((r) => [String(r._id), r.count]));
 
@@ -68,6 +71,8 @@ export const getAdminOrganizers = async (req, res) => {
         organizerAmount,
         grossRevenue: s.grossRevenue || 0,
         platformFees: s.platformFees || 0,
+        /* made / withdrawn / left — see services/organizerMoney.service.js */
+        money: moneyByOrg.get(String(org._id)),
       };
     });
 
@@ -80,6 +85,21 @@ export const getAdminOrganizers = async (req, res) => {
     res.status(500).json({ message: "Failed to load organizers" });
   }
 };
+/* GET /api/admin/organizers/:id/money — every record behind one organizer's
+   made / withdrawn / left figures. */
+export const getAdminOrganizerMoney = async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: "Invalid organizer id" });
+    const organizer = await User.findById(req.params.id).select("name email role").lean();
+    if (!organizer) return res.status(404).json({ message: "Organizer not found" });
+    const records = await getOrganizerMoneyRecords(organizer._id);
+    res.json({ organizer: { _id: organizer._id, name: organizer.name, email: organizer.email }, generatedAt: new Date().toISOString(), ...records });
+  } catch (err) {
+    console.error("ADMIN ORGANIZER MONEY ERROR:", err);
+    res.status(500).json({ message: "Failed to load this organizer's money records" });
+  }
+};
+
 export const getAdminEvents = async (req, res) => {
   try {
     const events = await Event.find()
