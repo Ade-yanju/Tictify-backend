@@ -7,6 +7,7 @@ import { findEventByIdOrSlug } from "../utils/resolveEvent.js";
 import { reconcileEventSold } from "../services/soldReconcile.service.js";
 import mongoose from "mongoose";
 import { getOrganizersMoney, getOrganizerMoneyRecords } from "../services/organizerMoney.service.js";
+import { recordManualPayout } from "../services/payoutGuard.service.js";
 
 export const getAdminOrganizers = async (req, res) => {
   try {
@@ -97,6 +98,25 @@ export const getAdminOrganizerMoney = async (req, res) => {
   } catch (err) {
     console.error("ADMIN ORGANIZER MONEY ERROR:", err);
     res.status(500).json({ message: "Failed to load this organizer's money records" });
+  }
+};
+
+/* POST /api/admin/organizers/:id/manual-payout — record a payout made
+   outside Paystack. Debits the wallet atomically and shows on the
+   organizer's account as a completed withdrawal. */
+export const postAdminManualPayout = async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ message: "Invalid organizer id" });
+    const organizer = await User.findById(req.params.id).select("_id name").lean();
+    if (!organizer) return res.status(404).json({ message: "Organizer not found" });
+    const { amount, paidAt, bankName, accountLast4, note } = req.body || {};
+    const { withdrawal, balanceAfter } = await recordManualPayout({ organizerId: organizer._id, amount, paidAt, bankName, accountLast4, note, adminId: req.user._id });
+    console.log(`🧾 Manual payout recorded: ₦${withdrawal.amount} for ${organizer._id} by ${req.user._id}`);
+    res.status(201).json({ message: "Payout recorded and deducted from the wallet", withdrawalId: withdrawal._id, balanceAfter });
+  } catch (err) {
+    if (err.httpStatus) return res.status(err.httpStatus).json({ message: err.message });
+    console.error("ADMIN MANUAL PAYOUT ERROR:", err);
+    res.status(500).json({ message: "Failed to record the payout — nothing was changed" });
   }
 };
 

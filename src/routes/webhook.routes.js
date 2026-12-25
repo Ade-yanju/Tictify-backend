@@ -1,5 +1,5 @@
 import express from "express";
-import { handlePaymentWebhook } from "../controllers/webhook.controller.js";
+import { handlePaymentWebhook, handleTransferApproval } from "../controllers/webhook.controller.js";
 
 const router = express.Router();
 
@@ -11,6 +11,9 @@ const router = express.Router();
  * Raw body is provided by the app-level express.raw() mount in index.js.
  */
 router.post("/paystack", handlePaymentWebhook);
+/* Transfer approval URL (Paystack dashboard): every transfer must be a
+   Tictify withdrawal already debited from an organizer's wallet. */
+router.post("/paystack/transfer-approval", handleTransferApproval);
 router.post("/webhook/paystack", handlePaymentWebhook);
 
 export default router;

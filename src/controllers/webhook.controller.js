@@ -17,6 +17,7 @@ import {
 } from "../services/whatsapp.service.js";
 import { isEventSalesOrganizer } from "../services/eventCohost.service.js";
 import { invalidateRevenueCache } from "../services/paystackRevenue.service.js";
+import { alertAdmins, reviewTransferApproval, withdrawalIdFromReference } from "../services/payoutGuard.service.js";
 import {
   processInstallmentPayment,
   emailInstallmentPlanUpdate,
@@ -30,6 +31,32 @@ const PUBLIC_API =
    transfer.success  → confirm the withdrawal as SUCCESS
    transfer.failed / transfer.reversed → mark FAILED and return
    the held money to the organizer's wallet (exactly once). */
+/* The atomic update matched nothing. Either Paystack is ahead of us (the
+   payout call hasn't saved PROCESSING yet → ask Paystack to resend), the
+   withdrawal is already final (duplicate → ignore), or no withdrawal sent
+   this transfer at all (→ alert the admins: money left with no account). */
+async function unmatchedTransferEvent(Withdrawal, payload, res) {
+  const data = payload?.data || {};
+  const reference = data.reference;
+  const id = withdrawalIdFromReference(reference);
+  const known = await Withdrawal.findOne({ $or: [{ paystackReference: reference }, ...(id ? [{ _id: id }] : [])] }).select("status").lean();
+  if (known?.status === "PENDING") return res.status(503).send("retry later");
+  if (known) return res.status(200).send("ignored");
+  if (payload.event === "transfer.success") {
+    const recipient = data.recipient?.details || {};
+    alertAdmins({
+      subject: "Paystack transfer not linked to any Tictify account",
+      lines: [
+        `₦${(Number(data.amount || 0) / 100).toLocaleString("en-NG")} left the Paystack balance with reference ${reference}.`,
+        `Recipient: ${data.recipient?.name || recipient.account_name || "unknown"} · ${recipient.bank_name || ""} ${recipient.account_number ? "····" + String(recipient.account_number).slice(-4) : ""}`.trim(),
+        "No organizer withdrawal sent this transfer, so it is not reflected on anyone's Tictify account.",
+      ],
+      dedupeKey: `unlinked-transfer:${reference}`,
+    });
+  }
+  return res.status(200).send("ignored");
+}
+
 async function handleTransferEvent(payload, res) {
   try {
     const Withdrawal = (await import("../models/Withdrawal.js")).default;
@@ -61,6 +88,8 @@ async function handleTransferEvent(payload, res) {
           href: "/organizer/withdraw",
           dedupeKey: "withdrawal:" + String(withdrawal._id) + ":SUCCESS",
         }).catch((err) => console.error("WITHDRAWAL NOTIFICATION ERROR:", err.message));
+      } else {
+        return unmatchedTransferEvent(Withdrawal, payload, res);
       }
       console.log(`✅ Transfer confirmed: ${reference}`);
       return res.status(200).send("processed");
@@ -89,7 +118,7 @@ async function handleTransferEvent(payload, res) {
         },
         { new: true },
       );
-      if (!withdrawal) return res.status(200).send("ignored");
+      if (!withdrawal) return unmatchedTransferEvent(Withdrawal, payload, res);
 
       // Money never reached the organizer → give it back
       await Wallet.updateOne(
@@ -194,6 +223,47 @@ export async function emailTicketToGuest(reference) {
     console.error("Ticket email lookup failed:", err.message);
   }
 }
+
+/* =====================================================
+   PAYSTACK TRANSFER APPROVAL
+   Paystack asks before sending each transfer. 200 = send it, 400 = refuse.
+   Approved only for a Tictify withdrawal already debited from the
+   organizer's wallet, for exactly its amount (payoutGuard.service.js).
+   No state changes here, so a forged request can't do anything.
+===================================================== */
+export const handleTransferApproval = async (req, res) => {
+  try {
+    const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body || {}));
+    const signature = req.headers["x-paystack-signature"];
+    if (signature && process.env.PAYSTACK_SECRET_KEY) {
+      const expected = crypto.createHmac("sha512", process.env.PAYSTACK_SECRET_KEY).update(raw).digest("hex");
+      const a = Buffer.from(String(signature), "utf8");
+      const b = Buffer.from(expected, "utf8");
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.status(400).json({ approved: false, reason: "Invalid signature" });
+    }
+    let body;
+    try { body = JSON.parse(raw.toString() || "{}"); } catch { return res.status(400).json({ approved: false, reason: "Unreadable request" }); }
+
+    const verdict = await reviewTransferApproval(body);
+    if (verdict.approve) return res.status(200).json({ approved: true });
+
+    const refused = verdict.results.filter((r) => !r.approve);
+    console.warn("⛔ Transfer refused:", JSON.stringify(refused));
+    alertAdmins({
+      subject: "Paystack transfer refused — not a Tictify withdrawal",
+      lines: [
+        "Someone tried to send money from the Paystack balance and Tictify refused it.",
+        ...refused.map((r) => `Reference ${r.reference || "(none)"} · ₦${((r.amountKobo || 0) / 100).toLocaleString("en-NG")} — ${r.reason}`),
+      ],
+      dedupeKey: `refused-transfer:${refused.map((r) => r.reference).join(",")}`,
+    });
+    return res.status(400).json({ approved: false, reason: refused[0]?.reason || verdict.reason || "Refused" });
+  } catch (err) {
+    // Fail closed: when in doubt, the money stays in the balance.
+    console.error("TRANSFER APPROVAL ERROR:", err);
+    return res.status(400).json({ approved: false, reason: "Could not verify" });
+  }
+};
 
 /* =====================================================
    PAYSTACK WEBHOOK — PRODUCTION SAFE

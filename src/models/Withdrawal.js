@@ -61,6 +61,11 @@ const withdrawalSchema = new mongoose.Schema(
     paystackTransferStatus: String,
     // Reused on retries so an uncertain API response cannot create a duplicate payout.
     paystackRecipientCode: String,
+
+    /* A payout made outside Paystack (bank app) and recorded by an admin.
+       Recording it debits the wallet in the same transaction. */
+    recordedManually: { type: Boolean, default: false },
+    manualNote: String,
   },
   { timestamps: true },
 );

@@ -127,7 +127,7 @@ export async function getOrganizerMoneyRecords(organizerId) {
     Wallet.findOne({ organizer: organizerId }).select("balance updatedAt").lean(),
     WalletTransaction.find({ organizer: organizerId, reference: { $not: /^WD-/ } }).sort({ createdAt: -1 }).lean(),
     Withdrawal.find({ organizer: organizerId }).sort({ createdAt: -1 })
-      .select("amount netAmount transferFee status bankDetails paystackReference paystackTransferCode approvedAt paidAt createdAt failureReason").lean(),
+      .select("amount netAmount transferFee status bankDetails paystackReference paystackTransferCode approvedAt paidAt createdAt failureReason recordedManually manualNote").lean(),
   ]);
   // Same rule as the aggregate: credited to salesOrganizer, else organizer.
   const own = payments.filter((p) => String(p.salesOrganizer || p.organizer) === String(organizerId));
@@ -159,7 +159,7 @@ export async function getOrganizerMoneyRecords(organizerId) {
       channel: isManualPayout(w) ? "Manual (outside Paystack)" : w.paystackReference || w.paystackTransferCode ? "Paystack transfer" : "",
       paystackReference: w.paystackReference || "", bank: w.bankDetails?.bankName || "",
       accountLast4: String(w.bankDetails?.accountNumber || "").slice(-4),
-      amount: w.amount || 0, toBank: w.netAmount ?? w.amount ?? 0, fee: w.transferFee || 0, note: w.failureReason || "",
+      amount: w.amount || 0, toBank: w.netAmount ?? w.amount ?? 0, fee: w.transferFee || 0, note: w.recordedManually ? `Recorded by admin: ${w.manualNote || ""}` : w.failureReason || "",
     })),
   };
 }
