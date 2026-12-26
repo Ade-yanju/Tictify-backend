@@ -7,32 +7,42 @@
                                      (organizerAmount; installment plans count
                                      once, on their completing payment)
               + commissions earned   wallet CREDITs that aren't withdrawals
-                                     (affiliate / ambassador commission)
               − affiliate cuts       wallet DEBITs AFF-* (paid to affiliates)
    held       = cancelled events     wallet DEBITs CANCEL-* (kept for refunds)
-   withdrawn  = withdrawals paid out (Paystack SUCCESS/PAID, or manual payouts)
+   withdrawn  = withdrawals with EVIDENCE that money left (see below)
    processing = withdrawals in flight (money already held from the wallet)
    left       = Wallet.balance       — what the organizer can withdraw now
 
+   Evidence that a withdrawal was paid (classifyWithdrawals):
+   · Paystack confirmed it          SUCCESS/PAID with a Paystack reference
+   · An admin recorded it           recordedManually (wallet debited with it)
+   · The wallet was debited for it  a WD-HOLD/WD-MANUAL ledger row, not refunded
+   · An admin marked it paid        status PAID/SUCCESS or a payment date, and
+                                    it is not a copy of a Paystack payout
+   An old APPROVED request with none of these is NOT counted: it is listed
+   for review. A copy of a Paystack payout (same amount, paid through
+   Paystack within 30 days) is not counted twice.
+
+   Rule: nobody can withdraw more than they made. If the weakly-evidenced
+   payouts would push withdrawn above made, those are held back for review
+   (newest first) instead of being counted.
+
    Check: made − held − withdrawn − processing should equal left. When it
-   doesn't, the difference is reported, never hidden (old manual payouts or
-   hand-edited wallets are the usual cause).
+   doesn't, the difference is reported, never hidden.
 ═══════════════════════════════════════════════════════════ */
 import Payment from "../models/Payment.js";
 import Wallet from "../models/Wallet.js";
 import WalletTransaction from "../models/WalletTransaction.js";
 import Withdrawal from "../models/Withdrawal.js";
 import Event from "../models/Event.js";
-import { isPaidOut, isManualPayout, withdrawalDisplayStatus, IN_FLIGHT_WITHDRAWAL_FILTER, PAID_OUT_WITHDRAWAL_FILTER } from "../utils/withdrawalStatus.js";
+import { hasPaystackPayout, withdrawalDisplayStatus } from "../utils/withdrawalStatus.js";
 
 const kobo = (v) => Math.round(Number(v || 0) * 100);
 const naira = (k) => k / 100;
 const isWithdrawalEntry = (ref) => /^WD-/.test(String(ref || ""));
-
-function isInFlight(w) {
-  if (["PENDING", "PROCESSING"].includes(w.status)) return true;
-  return w.status === "APPROVED" && !isManualPayout(w);
-}
+const DAY = 86400e3;
+const DUPLICATE_WINDOW_MS = 30 * DAY;
+const MONEY_STATUSES = ["APPROVED", "PAID", "SUCCESS"];
 
 /* Classify one wallet-transaction record (non-withdrawal ones only). */
 export function walletEntryKind(entry) {
@@ -44,27 +54,96 @@ export function walletEntryKind(entry) {
   return "commissionsEarned";
 }
 
+/* Which withdrawals the wallet ledger shows as debited / refunded. */
+export function withdrawalLedgerEvidence(ledgerEntries = []) {
+  const debited = new Set();
+  const refunded = new Set();
+  for (const e of ledgerEntries) {
+    const m = String(e.reference || "").match(/^WD-(?:HOLD|MANUAL|ADMIN-REFUND|TRANSFER-FAIL)-([a-f0-9]{24})$/i);
+    if (!m) continue;
+    (e.type === "DEBIT" ? debited : refunded).add(m[1].toLowerCase());
+  }
+  return { debited, refunded };
+}
+
+const time = (w) => new Date(w.paidAt || w.approvedAt || w.createdAt || 0).getTime();
+
+/* Pure: decide, with a reason, how every withdrawal counts.
+   counted: "withdrawn" | "processing" | "review" | "none" */
+export function classifyWithdrawals({ withdrawals = [], ledger = { debited: new Set(), refunded: new Set() }, madeK = Infinity }) {
+  const out = withdrawals.map((w) => {
+    const id = String(w._id || "").toLowerCase();
+    const paystack = hasPaystackPayout(w);
+    if (["PENDING", "PROCESSING"].includes(w.status) || (w.status === "APPROVED" && paystack)) {
+      return { w, counted: "processing", evidence: "inFlight", reason: "On its way to the bank — already taken from the wallet" };
+    }
+    if (!MONEY_STATUSES.includes(w.status)) {
+      return { w, counted: "none", evidence: "notPaid", reason: w.status === "FAILED" ? "Failed — money returned to the wallet" : `${w.status} — no money left` };
+    }
+    if (paystack) return { w, counted: "withdrawn", evidence: "paystack", reason: "Confirmed by Paystack" };
+    if (w.recordedManually) return { w, counted: "withdrawn", evidence: "recorded", reason: "Payout outside Paystack, recorded by an admin and deducted from the wallet" };
+    if (ledger.debited.has(id) && !ledger.refunded.has(id)) {
+      return { w, counted: "withdrawn", evidence: "walletDebited", reason: "Manual payout — the wallet was debited for it" };
+    }
+    const markedPaid = w.status === "PAID" || w.status === "SUCCESS" || Boolean(w.paidAt);
+    return markedPaid
+      ? { w, counted: "withdrawn", evidence: "markedPaid", weak: true, reason: "Marked paid by an admin (no wallet record)" }
+      : { w, counted: "review", evidence: "unconfirmed", reason: "Approved, but nothing shows the money was sent: no Paystack transfer, no payment date, no wallet deduction" };
+  });
+
+  // A manual row with the same amount as a Paystack payout made within 30
+  // days after it is the same payout recorded twice — count it once.
+  const paystackPaid = out.filter((r) => r.evidence === "paystack");
+  const used = new Set();
+  for (const r of out) {
+    if (!["markedPaid", "unconfirmed"].includes(r.evidence)) continue;
+    const copy = paystackPaid.find((p) => !used.has(p) && kobo(p.w.amount) === kobo(r.w.amount)
+      && time(p.w) >= time(r.w) - DAY && time(p.w) - time(r.w) <= DUPLICATE_WINDOW_MS);
+    if (copy) {
+      used.add(copy);
+      Object.assign(r, { counted: "review", evidence: "duplicate", weak: false, duplicateOf: String(copy.w._id),
+        reason: `Same amount was paid through Paystack on ${new Date(time(copy.w)).toISOString().slice(0, 10)} — looks like the same payout recorded twice` });
+    }
+  }
+
+  // Nobody can withdraw more than they made: hold back weak ones, newest first.
+  let withdrawnK = out.filter((r) => r.counted === "withdrawn").reduce((t, r) => t + kobo(r.w.amount), 0);
+  const weak = out.filter((r) => r.counted === "withdrawn" && r.weak).sort((a, b) => time(b.w) - time(a.w));
+  for (const r of weak) {
+    if (withdrawnK <= madeK) break;
+    withdrawnK -= kobo(r.w.amount);
+    Object.assign(r, { counted: "review", evidence: "exceedsEarnings", reason: "Can't have been paid from earnings: counting it would make withdrawals larger than what they made" });
+  }
+  return out;
+}
+
 /* Pure: one organizer's figures from their records. All inputs in naira. */
-export function summarizeOrganizerMoney({ ticketEarnings = 0, walletEntries = [], withdrawals = [], walletBalance = null }) {
+export function summarizeOrganizerMoney({ ticketEarnings = 0, walletEntries = [], withdrawals = [], withdrawalLedger = [], walletBalance = null }) {
   const k = { ticketEarnings: kobo(ticketEarnings), commissionsEarned: 0, affiliateCuts: 0, otherDebits: 0, heldForRefunds: 0 };
   for (const entry of walletEntries) {
     const kind = walletEntryKind(entry);
     if (kind) k[kind] += kobo(entry.amount);
   }
-  let withdrawnK = 0, toBankK = 0, feesK = 0, processingK = 0, paidCount = 0, manualCount = 0, processingCount = 0;
-  for (const w of withdrawals) {
-    if (isPaidOut(w)) {
-      withdrawnK += kobo(w.amount);
-      toBankK += kobo(w.netAmount ?? w.amount);
-      feesK += kobo(w.transferFee);
+  const madeK = k.ticketEarnings + k.commissionsEarned - k.affiliateCuts;
+  const classified = classifyWithdrawals({ withdrawals, ledger: withdrawalLedgerEvidence(withdrawalLedger), madeK });
+
+  let withdrawnK = 0, toBankK = 0, feesK = 0, processingK = 0, reviewK = 0;
+  let paidCount = 0, manualCount = 0, processingCount = 0, reviewCount = 0;
+  for (const r of classified) {
+    if (r.counted === "withdrawn") {
+      withdrawnK += kobo(r.w.amount);
+      toBankK += kobo(r.w.netAmount ?? r.w.amount);
+      feesK += kobo(r.w.transferFee);
       paidCount += 1;
-      if (isManualPayout(w)) manualCount += 1;
-    } else if (isInFlight(w)) {
-      processingK += kobo(w.amount);
+      if (r.evidence !== "paystack") manualCount += 1;
+    } else if (r.counted === "processing") {
+      processingK += kobo(r.w.amount);
       processingCount += 1;
+    } else if (r.counted === "review") {
+      reviewK += kobo(r.w.amount);
+      reviewCount += 1;
     }
   }
-  const madeK = k.ticketEarnings + k.commissionsEarned - k.affiliateCuts;
   const expectedLeftK = madeK - k.heldForRefunds - k.otherDebits - withdrawnK - processingK;
   const leftK = walletBalance == null ? null : kobo(walletBalance);
   return {
@@ -81,38 +160,69 @@ export function summarizeOrganizerMoney({ ticketEarnings = 0, walletEntries = []
     manualWithdrawalCount: manualCount,
     processing: naira(processingK),
     processingCount,
+    notCounted: naira(reviewK),
+    notCountedCount: reviewCount,
+    overWithdrawn: withdrawnK > madeK,
     left: leftK == null ? 0 : naira(leftK),
     hasWallet: leftK != null,
     expectedLeft: naira(expectedLeftK),
     difference: naira((leftK ?? 0) - expectedLeftK),
     addsUp: (leftK ?? 0) === expectedLeftK,
+    _classified: classified,
   };
 }
 
 const creditedTo = { $ifNull: ["$salesOrganizer", "$organizer"] };
 const ticketSale = { status: "SUCCESS", countsAsTicketSale: { $ne: false } };
+/* Older payments predate organizerAmount: rebuild it as what the guest paid
+   minus Tictify's fee and the processing fee (both added on top of tickets). */
+const organizerShare = {
+  $ifNull: ["$organizerAmount", { $max: [0, { $subtract: [{ $ifNull: ["$amount", 0] }, { $add: [{ $ifNull: ["$platformFee", 0] }, { $ifNull: ["$processingFee", 0] }] }] }] }],
+};
+export const paymentShare = (p) => (p.organizerAmount != null ? Number(p.organizerAmount) : Math.max(0, Number(p.amount || 0) - Number(p.platformFee || 0) - Number(p.processingFee || 0)));
 
-/* Figures for many organizers in four queries. Returns Map(id → summary). */
+const WITHDRAWAL_FIELDS = "organizer amount netAmount transferFee status paystackReference paystackTransferCode paidAt approvedAt createdAt recordedManually";
+const publicSummary = ({ _classified, ...summary }) => summary;
+
+/* Figures for many organizers in five queries. Returns Map(id → summary). */
 export async function getOrganizersMoney(organizerIds) {
+  const all = await computeOrganizersMoney(organizerIds);
+  return new Map([...all].map(([id, summary]) => [id, publicSummary(summary)]));
+}
+
+/* How every withdrawal of these users counts — the one rule the Paystack
+   activity page and the organizers page share. Map(withdrawalId → verdict). */
+export async function getWithdrawalVerdicts(organizerIds) {
+  const all = await computeOrganizersMoney(organizerIds);
+  const verdicts = new Map();
+  for (const summary of all.values()) {
+    for (const { w, counted, evidence, reason } of summary._classified) verdicts.set(String(w._id), { counted, evidence, reason });
+  }
+  return verdicts;
+}
+
+async function computeOrganizersMoney(organizerIds) {
   const ids = organizerIds.map(String);
-  const [earnRows, wallets, entries, withdrawals] = await Promise.all([
+  const [earnRows, wallets, entries, ledger, withdrawals] = await Promise.all([
     Payment.aggregate([
       { $match: ticketSale },
-      { $group: { _id: creditedTo, total: { $sum: { $ifNull: ["$organizerAmount", 0] } } } },
+      { $group: { _id: creditedTo, total: { $sum: organizerShare } } },
     ]),
     Wallet.find({ organizer: { $in: organizerIds } }).select("organizer balance").lean(),
     WalletTransaction.find({ organizer: { $in: organizerIds }, reference: { $not: /^WD-/ } }).select("organizer type amount reference").lean(),
-    Withdrawal.find({ organizer: { $in: organizerIds }, $or: [PAID_OUT_WITHDRAWAL_FILTER, IN_FLIGHT_WITHDRAWAL_FILTER] })
-      .select("organizer amount netAmount transferFee status paystackReference paystackTransferCode").lean(),
+    WalletTransaction.find({ organizer: { $in: organizerIds }, reference: /^WD-/ }).select("organizer type reference").lean(),
+    Withdrawal.find({ organizer: { $in: organizerIds } }).select(WITHDRAWAL_FIELDS).lean(),
   ]);
   const group = (rows) => rows.reduce((m, r) => { const key = String(r.organizer); (m.get(key) || m.set(key, []).get(key)).push(r); return m; }, new Map());
   const earn = new Map(earnRows.map((r) => [String(r._id), r.total]));
   const bal = new Map(wallets.map((w) => [String(w.organizer), w.balance]));
   const ent = group(entries);
+  const led = group(ledger);
   const wds = group(withdrawals);
   return new Map(ids.map((id) => [id, summarizeOrganizerMoney({
     ticketEarnings: earn.get(id) || 0,
     walletEntries: ent.get(id) || [],
+    withdrawalLedger: led.get(id) || [],
     withdrawals: wds.get(id) || [],
     walletBalance: bal.has(id) ? bal.get(id) : null,
   })]));
@@ -120,23 +230,25 @@ export async function getOrganizersMoney(organizerIds) {
 
 /* One organizer, with every record behind every figure. */
 export async function getOrganizerMoneyRecords(organizerId) {
-  const [payments, wallet, entries, withdrawals] = await Promise.all([
+  const [payments, wallet, entries, ledger, withdrawals] = await Promise.all([
     Payment.find({ ...ticketSale, $or: [{ salesOrganizer: organizerId }, { organizer: organizerId }] })
-      .select("reference amount organizerAmount platformFee quantity ticketType event email verifiedAt createdAt installmentPlan salesOrganizer organizer")
+      .select("reference amount organizerAmount platformFee processingFee quantity ticketType event email verifiedAt createdAt installmentPlan salesOrganizer organizer")
       .sort({ createdAt: -1 }).lean(),
     Wallet.findOne({ organizer: organizerId }).select("balance updatedAt").lean(),
     WalletTransaction.find({ organizer: organizerId, reference: { $not: /^WD-/ } }).sort({ createdAt: -1 }).lean(),
+    WalletTransaction.find({ organizer: organizerId, reference: /^WD-/ }).select("type reference").lean(),
     Withdrawal.find({ organizer: organizerId }).sort({ createdAt: -1 })
-      .select("amount netAmount transferFee status bankDetails paystackReference paystackTransferCode approvedAt paidAt createdAt failureReason recordedManually manualNote").lean(),
+      .select(`${WITHDRAWAL_FIELDS} bankDetails failureReason manualNote`).lean(),
   ]);
   // Same rule as the aggregate: credited to salesOrganizer, else organizer.
   const own = payments.filter((p) => String(p.salesOrganizer || p.organizer) === String(organizerId));
   const eventIds = [...new Set(own.map((p) => String(p.event)).filter(Boolean))];
   const events = new Map((await Event.find({ _id: { $in: eventIds } }).select("title").lean()).map((e) => [String(e._id), e.title]));
 
-  const summary = summarizeOrganizerMoney({
-    ticketEarnings: naira(own.reduce((t, p) => t + kobo(p.organizerAmount), 0)),
+  const { _classified: classified, ...summary } = summarizeOrganizerMoney({
+    ticketEarnings: naira(own.reduce((t, p) => t + kobo(paymentShare(p)), 0)),
     walletEntries: entries,
+    withdrawalLedger: ledger,
     withdrawals,
     walletBalance: wallet ? wallet.balance : null,
   });
@@ -146,20 +258,23 @@ export async function getOrganizerMoneyRecords(organizerId) {
     sales: own.map((p) => ({
       date: p.verifiedAt || p.createdAt, reference: p.reference, event: events.get(String(p.event)) || "",
       ticketType: p.ticketType || "", quantity: p.quantity || 1, buyer: p.email || "",
-      paidByGuest: p.amount || 0, tictifyFee: p.platformFee || 0, earned: p.organizerAmount || 0,
-      kind: p.installmentPlan ? "Installment plan (completed)" : "Ticket order",
+      paidByGuest: p.amount || 0, tictifyFee: p.platformFee || 0, earned: paymentShare(p),
+      kind: p.installmentPlan ? "Installment plan (completed)" : p.organizerAmount == null ? "Ticket order (older record — share rebuilt)" : "Ticket order",
     })),
     adjustments: entries.map((e) => ({
       date: e.createdAt, reference: e.reference, description: e.description || "",
       kind: walletEntryKind(e), sign: e.type === "DEBIT" ? -1 : 1, amount: e.amount,
     })),
-    withdrawals: withdrawals.map((w) => ({
-      date: w.paidAt || w.approvedAt || w.createdAt, id: String(w._id), status: withdrawalDisplayStatus(w), storedStatus: w.status,
-      counted: isPaidOut(w) ? "withdrawn" : isInFlight(w) ? "processing" : "not counted",
-      channel: isManualPayout(w) ? "Manual (outside Paystack)" : w.paystackReference || w.paystackTransferCode ? "Paystack transfer" : "",
+    withdrawals: classified.map(({ w, counted, evidence, reason, duplicateOf }) => ({
+      date: w.paidAt || w.approvedAt || w.createdAt, requestedAt: w.createdAt, id: String(w._id),
+      status: withdrawalDisplayStatus(w), storedStatus: w.status, counted, evidence, reason, duplicateOf: duplicateOf || "",
+      // Only an unconfirmed old request can be settled by an admin from here.
+      canReconcile: counted === "review",
+      channel: hasPaystackPayout(w) ? "Paystack transfer" : MONEY_STATUSES.includes(w.status) ? "Manual (outside Paystack)" : "",
       paystackReference: w.paystackReference || "", bank: w.bankDetails?.bankName || "",
       accountLast4: String(w.bankDetails?.accountNumber || "").slice(-4),
-      amount: w.amount || 0, toBank: w.netAmount ?? w.amount ?? 0, fee: w.transferFee || 0, note: w.recordedManually ? `Recorded by admin: ${w.manualNote || ""}` : w.failureReason || "",
+      amount: w.amount || 0, toBank: w.netAmount ?? w.amount ?? 0, fee: w.transferFee || 0,
+      note: w.recordedManually ? `Recorded by admin: ${w.manualNote || ""}` : w.failureReason || "",
     })),
   };
 }

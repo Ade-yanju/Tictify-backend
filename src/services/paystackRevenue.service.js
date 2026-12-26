@@ -28,7 +28,8 @@ import {
   koboToNaira,
   PAYSTACK_HISTORY_FROM,
 } from "./paystack.service.js";
-import { hasPaystackPayout, isManualPayout, isPaidOut } from "../utils/withdrawalStatus.js";
+import { hasPaystackPayout, isPaidOut } from "../utils/withdrawalStatus.js";
+import { getWithdrawalVerdicts } from "./organizerMoney.service.js";
 import { buildWithdrawalReferenceMap, matchWithdrawal } from "../utils/paystackMatch.js";
 
 export const SETTLEMENT_OWNER = process.env.PAYSTACK_SETTLEMENT_OWNER || "Nelson";
@@ -76,6 +77,9 @@ export function buildRevenueBreakdown({
   settlementOwner = SETTLEMENT_OWNER,
   settlementAccount = SETTLEMENT_ACCOUNT,
   transferOwner = UNLINKED_OWNER,
+  // Map(withdrawalId → { counted }) from organizerMoney.service — evidence
+  // based. Without it, the stored status alone decides (tests, fallbacks).
+  withdrawalVerdicts = null,
 }) {
   const c = {
     grossKobo: 0, count: 0, paystackFeeKobo: 0,
@@ -190,11 +194,22 @@ export function buildRevenueBreakdown({
   const manual = bucket();
   const inFlight = bucket();
   const manualItems = [];
+  const unconfirmed = { ...bucket(), items: [] };
   for (const w of withdrawals) {
     const toBank = k(w.netAmount ?? w.amount);
-    if (isPaidOut(w)) {
+    const verdict = withdrawalVerdicts?.get(String(w._id));
+    const paid = verdict ? verdict.counted === "withdrawn" : isPaidOut(w);
+    if (verdict?.counted === "review") {
       if (!inRange(withdrawalPaidDate(w), from, to)) continue;
-      const target = isManualPayout(w) ? manual : viaPaystack;
+      unconfirmed.count += 1;
+      unconfirmed.toBankKobo += toBank;
+      unconfirmed.walletKobo += k(w.amount);
+      unconfirmed.items.push({ id: String(w._id), organizer: w.organizer?.name || "Organizer", amountToBank: naira(toBank), storedStatus: w.status, date: withdrawalPaidDate(w), reason: verdict.reason });
+      continue;
+    }
+    if (paid) {
+      if (!inRange(withdrawalPaidDate(w), from, to)) continue;
+      const target = hasPaystackPayout(w) ? viaPaystack : manual;
       target.count += 1;
       target.toBankKobo += toBank;
       target.walletKobo += k(w.amount);
@@ -399,6 +414,8 @@ export function buildRevenueBreakdown({
       viaPaystack: out(viaPaystack),
       manual: { ...out(manual), items: manualItems.slice(0, 200) },
       inFlight: out(inFlight),
+      // Marked paid in the database but with no evidence money left — not counted.
+      unconfirmed: { ...out(unconfirmed), items: unconfirmed.items.slice(0, 200) },
     },
     evidence,
     settlements: {
@@ -502,8 +519,11 @@ async function loadRevenue({ from, to }) {
   const plans = await findByChunks(InstallmentPlan, "_id", planIds, "status ticketSubtotal platformFee principalDue");
   const plansById = new Map(plans.map((p) => [String(p._id), p]));
 
+  const organizerIds = [...new Set(withdrawals.map((w) => String(w.organizer?._id || w.organizer || "")).filter(Boolean))];
+  const withdrawalVerdicts = await getWithdrawalVerdicts(organizerIds);
+
   const { evidence, ...breakdown } = buildRevenueBreakdown({
-    transactions: txResult.entries, paymentsByRef, plansById, signupsByRef, withdrawals,
+    transactions: txResult.entries, paymentsByRef, plansById, signupsByRef, withdrawals, withdrawalVerdicts,
     settlements: settlementResult.entries, transfers: transferResult.entries, availableBalance, from, to,
   });
 

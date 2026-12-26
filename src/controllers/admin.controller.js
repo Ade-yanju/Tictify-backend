@@ -7,7 +7,7 @@ import { findEventByIdOrSlug } from "../utils/resolveEvent.js";
 import { reconcileEventSold } from "../services/soldReconcile.service.js";
 import mongoose from "mongoose";
 import { getOrganizersMoney, getOrganizerMoneyRecords } from "../services/organizerMoney.service.js";
-import { recordManualPayout } from "../services/payoutGuard.service.js";
+import { recordManualPayout, reconcileUnconfirmedWithdrawal } from "../services/payoutGuard.service.js";
 
 export const getAdminOrganizers = async (req, res) => {
   try {
@@ -117,6 +117,21 @@ export const postAdminManualPayout = async (req, res) => {
     if (err.httpStatus) return res.status(err.httpStatus).json({ message: err.message });
     console.error("ADMIN MANUAL PAYOUT ERROR:", err);
     res.status(500).json({ message: "Failed to record the payout — nothing was changed" });
+  }
+};
+
+/* POST /api/admin/withdrawals/:id/reconcile — settle a withdrawal the
+   money check couldn't confirm: { decision: "paid" | "not_paid", note }. */
+export const postAdminReconcileWithdrawal = async (req, res) => {
+  try {
+    const { decision, note } = req.body || {};
+    const result = await reconcileUnconfirmedWithdrawal({ withdrawalId: req.params.id, decision, note, adminId: req.user._id });
+    console.log(`🧾 Withdrawal ${req.params.id} reconciled as ${decision} by ${req.user._id}`);
+    res.json({ message: decision === "paid" ? "Recorded as paid and deducted from the wallet" : "Closed as not paid — the wallet was not changed", ...result });
+  } catch (err) {
+    if (err.httpStatus) return res.status(err.httpStatus).json({ message: err.message });
+    console.error("ADMIN RECONCILE WITHDRAWAL ERROR:", err);
+    res.status(500).json({ message: "Failed to settle this withdrawal — nothing was changed" });
   }
 };
 

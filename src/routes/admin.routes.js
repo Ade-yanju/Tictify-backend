@@ -18,6 +18,7 @@ import {
   getAdminOrganizers,
   getAdminOrganizerMoney,
   postAdminManualPayout,
+  postAdminReconcileWithdrawal,
   getAdminEvents,
   adminRecountEvent,
 } from "../controllers/admin.controller.js";
@@ -62,6 +63,7 @@ router.post("/reconcile-pending", authenticate, adminOnly, adminReconcilePending
 router.get("/organizers", authenticate, adminOnly, getAdminOrganizers);
 router.get("/organizers/:id/money", authenticate, adminOnly, getAdminOrganizerMoney);
 router.post("/organizers/:id/manual-payout", authenticate, adminOnly, postAdminManualPayout);
+router.post("/withdrawals/:id/reconcile", authenticate, adminOnly, postAdminReconcileWithdrawal);
 
 /* ================= EVENTS ================= */
 router.get("/events", authenticate, adminOnly, getAdminEvents);

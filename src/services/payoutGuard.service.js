@@ -163,3 +163,69 @@ export async function recordManualPayout({ organizerId, amount, paidAt, bankName
 
   return { withdrawal, balanceAfter };
 }
+
+/* Settle a withdrawal the money check could not confirm (old APPROVED
+   request with no evidence, or a copy of a Paystack payout).
+   decision "not_paid" → closed as REJECTED; the wallet is untouched.
+   decision "paid"     → deducted from the wallet now and recorded, so it
+                         shows on the organizer's account and can't be
+                         withdrawn again.
+   The server re-checks that the row is still unconfirmed before acting. */
+export async function reconcileUnconfirmedWithdrawal({ withdrawalId, decision, note, adminId }) {
+  if (!["paid", "not_paid"].includes(decision)) throw Object.assign(new Error("Choose paid or not paid"), { httpStatus: 400 });
+  const cleanNote = String(note || "").trim().slice(0, 240);
+  if (cleanNote.length < 3) throw Object.assign(new Error("Add a short note saying how you checked (e.g. bank statement, 12 Mar)"), { httpStatus: 400 });
+  if (!mongoose.isValidObjectId(withdrawalId)) throw Object.assign(new Error("Invalid withdrawal id"), { httpStatus: 400 });
+
+  const target = await Withdrawal.findById(withdrawalId).select("organizer status amount paidAt approvedAt createdAt").lean();
+  if (!target) throw Object.assign(new Error("Withdrawal not found"), { httpStatus: 404 });
+  const { getOrganizerMoneyRecords } = await import("./organizerMoney.service.js");
+  const records = await getOrganizerMoneyRecords(target.organizer);
+  const row = records.withdrawals.find((w) => w.id === String(withdrawalId));
+  if (!row?.canReconcile) throw Object.assign(new Error("This withdrawal is already confirmed or closed — nothing to settle"), { httpStatus: 409 });
+
+  const session = await mongoose.startSession();
+  let balanceAfter = null;
+  try {
+    await session.withTransaction(async () => {
+      // Claim the row in its current state so two admins can't settle it twice.
+      const claimed = await Withdrawal.findOneAndUpdate(
+        { _id: withdrawalId, status: target.status, recordedManually: { $ne: true } },
+        decision === "not_paid"
+          ? { $set: { status: "REJECTED", failedAt: new Date(), failureCode: "RECONCILED_NOT_PAID", failureReason: `Checked by admin — not paid: ${cleanNote}`, processedBy: adminId } }
+          : { $set: { status: "SUCCESS", recordedManually: true, manualNote: `Confirmed paid during reconciliation: ${cleanNote}`, paidAt: target.paidAt || target.approvedAt || target.createdAt, processedBy: adminId } },
+        { new: true, session },
+      );
+      if (!claimed) throw Object.assign(new Error("Someone else just changed this withdrawal — reload and check again"), { httpStatus: 409 });
+      if (decision === "paid") {
+        const wallet = await Wallet.findOneAndUpdate(
+          { organizer: target.organizer, balance: { $gte: target.amount } },
+          { $inc: { balance: -target.amount, totalWithdrawn: target.amount } },
+          { new: true, session },
+        );
+        if (!wallet) throw Object.assign(new Error("The wallet doesn't hold this amount, so it can't be deducted. If it was really paid, the organizer was overpaid — contact them."), { httpStatus: 409 });
+        balanceAfter = wallet.balance;
+        await WalletTransaction.create([{
+          organizer: target.organizer,
+          type: "DEBIT",
+          amount: target.amount,
+          reference: `WD-MANUAL-${withdrawalId}`,
+          description: `Old withdrawal confirmed paid by admin — ${cleanNote}`,
+        }], { session });
+      }
+    });
+  } finally {
+    await session.endSession();
+  }
+  if (decision === "paid") {
+    createNotification({
+      recipientId: target.organizer,
+      type: "WITHDRAWAL",
+      title: "Payout recorded on your account",
+      message: `A payout of ₦${Number(target.amount).toLocaleString("en-NG")} sent to your bank earlier has been recorded and deducted from your Tictify balance.`,
+      href: "/organizer/withdraw",
+      dedupeKey: `withdrawal:${withdrawalId}:RECONCILED`,
+    }).catch((err) => console.error("WITHDRAWAL NOTIFICATION ERROR:", err.message));
+  }
+  return { decision, balanceAfter };
+}
