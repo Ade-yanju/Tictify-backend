@@ -37,9 +37,15 @@ test("order fees: 3 × ₦5,000 in one order is cheaper than 3 separate orders",
 });
 
 test("Paystack transfer charge bands — sweep must budget these correctly", async () => {
+  /* What Paystack deducts from the balance for one transfer: its fee band
+     (₦10 up to ₦5,000 · ₦25 up to ₦50,000 · ₦50 above) plus ₦50 stamp duty
+     on transfers of ₦10,000 or more. The payout sweep only sends a transfer
+     when the settled balance covers amount + this charge. */
   const { paystackTransferCharge } = await import("../src/services/paystack.service.js");
-  assert.equal(paystackTransferCharge(5000), 10);   // ≤ ₦5,000
-  assert.equal(paystackTransferCharge(24900), 25);  // ₦5,001–₦50,000
-  assert.equal(paystackTransferCharge(50000), 25);
-  assert.equal(paystackTransferCharge(50001), 50);  // > ₦50,000
+  assert.equal(paystackTransferCharge(5000), 10);   // ≤ ₦5,000, no stamp duty
+  assert.equal(paystackTransferCharge(9999), 25);   // ₦5,001–₦50,000, under ₦10,000
+  assert.equal(paystackTransferCharge(10000), 75);  // stamp duty starts at ₦10,000
+  assert.equal(paystackTransferCharge(24900), 75);
+  assert.equal(paystackTransferCharge(50000), 75);
+  assert.equal(paystackTransferCharge(50001), 100); // > ₦50,000
 });
