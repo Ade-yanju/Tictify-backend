@@ -37,6 +37,41 @@ test("the reported row — an old approval marked paid but unaffordable is held 
   assert.equal(r.addsUp, true);
 });
 
+test("live case — two manual ₦200k payouts, both with database evidence, made ₦316k, wallet ₦116k", () => {
+  const r = summarizeOrganizerMoney({
+    ticketEarnings: 316000,
+    withdrawals: [
+      { _id: id(1), status: "APPROVED", amount: 200000, netAmount: 199900, transferFee: 100, createdAt: "2026-02-10T10:00:00Z" },
+      { _id: id(2), status: "SUCCESS", amount: 200000, netAmount: 200000, transferFee: 0, paidAt: "2026-04-02T10:00:00Z" },
+    ],
+    withdrawalLedger: [
+      { type: "DEBIT", reference: `WD-HOLD-${id(1)}` },
+      { type: "DEBIT", reference: `WD-HOLD-${id(2)}` },
+    ],
+    walletBalance: 116000,
+  });
+  assert.equal(r.withdrawn, 200000);          // never more than made
+  assert.ok(r.withdrawn <= r.made);
+  assert.equal(r.notCounted, 200000);
+  assert.equal(r.overWithdrawn, false);       // not a "sales missing" case — nothing was paid through Paystack
+  assert.equal(r.addsUp, true);
+  const held = r._classified.find((c) => c.counted === "review");
+  assert.equal(held.w._id, id(2));            // newest of equal evidence is held back
+  assert.equal(held.heldBackEvidence, "walletDebited");
+});
+
+test("a refund under any WD-…-<id> name cancels the wallet deduction", () => {
+  const r = summarizeOrganizerMoney({
+    ticketEarnings: 50000,
+    withdrawals: [{ _id: id(7), status: "APPROVED", amount: 20000 }],
+    withdrawalLedger: [{ type: "DEBIT", reference: `WD-HOLD-${id(7)}` }, { type: "CREDIT", reference: `WD-REVERSAL-${id(7)}` }],
+    walletBalance: 50000,
+  });
+  assert.equal(r._classified[0].counted, "review");
+  assert.equal(r.withdrawn, 0);
+  assert.equal(r.addsUp, true);
+});
+
 test("manual payouts count only with evidence", () => {
   const r = summarizeOrganizerMoney({
     ticketEarnings: 100000,

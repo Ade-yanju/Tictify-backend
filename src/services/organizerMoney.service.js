@@ -23,9 +23,12 @@
    for review. A copy of a Paystack payout (same amount, paid through
    Paystack within 30 days) is not counted twice.
 
-   Rule: nobody can withdraw more than they made. If the weakly-evidenced
-   payouts would push withdrawn above made, those are held back for review
-   (newest first) instead of being counted.
+   Rule: nobody can withdraw more than they made. Only Paystack's
+   confirmation is proof from outside our own database, so if manual payouts
+   (even ones with a ledger row or an admin record) would push withdrawn
+   above made, they are held back for review — weakest evidence first,
+   newest first — instead of being counted. A wallet can't go below zero,
+   so two manual payouts the earnings can't cover can't both be real.
 
    Check: made − held − withdrawn − processing should equal left. When it
    doesn't, the difference is reported, never hidden.
@@ -59,7 +62,9 @@ export function withdrawalLedgerEvidence(ledgerEntries = []) {
   const debited = new Set();
   const refunded = new Set();
   for (const e of ledgerEntries) {
-    const m = String(e.reference || "").match(/^WD-(?:HOLD|MANUAL|ADMIN-REFUND|TRANSFER-FAIL)-([a-f0-9]{24})$/i);
+    // Any WD-…-<withdrawalId> row: debits hold/deduct it, credits refund it
+    // (whatever the refund was named when it was written).
+    const m = String(e.reference || "").match(/^WD-.+-([a-f0-9]{24})$/i);
     if (!m) continue;
     (e.type === "DEBIT" ? debited : refunded).add(m[1].toLowerCase());
   }
@@ -106,13 +111,22 @@ export function classifyWithdrawals({ withdrawals = [], ledger = { debited: new 
     }
   }
 
-  // Nobody can withdraw more than they made: hold back weak ones, newest first.
+  // Nobody can withdraw more than they made. Paystack's confirmation is the
+  // only outside proof, so manual payouts are held back first: weakest
+  // evidence first, newest first, until withdrawn fits within earnings.
+  const STRENGTH = { markedPaid: 0, walletDebited: 1, recorded: 2 };
+  const EVIDENCE_TEXT = { markedPaid: "it was marked paid", walletDebited: "it has a wallet deduction record", recorded: "an admin recorded it" };
   let withdrawnK = out.filter((r) => r.counted === "withdrawn").reduce((t, r) => t + kobo(r.w.amount), 0);
-  const weak = out.filter((r) => r.counted === "withdrawn" && r.weak).sort((a, b) => time(b.w) - time(a.w));
-  for (const r of weak) {
+  const manual = out
+    .filter((r) => r.counted === "withdrawn" && r.evidence in STRENGTH)
+    .sort((a, b) => (STRENGTH[a.evidence] - STRENGTH[b.evidence]) || (time(b.w) - time(a.w)));
+  for (const r of manual) {
     if (withdrawnK <= madeK) break;
     withdrawnK -= kobo(r.w.amount);
-    Object.assign(r, { counted: "review", evidence: "exceedsEarnings", reason: "Can't have been paid from earnings: counting it would make withdrawals larger than what they made" });
+    Object.assign(r, {
+      counted: "review", heldBackEvidence: r.evidence, evidence: "exceedsEarnings",
+      reason: `Not counted: ${EVIDENCE_TEXT[r.evidence]}, but counting it would make withdrawals larger than what they made — the earnings can't cover it`,
+    });
   }
   return out;
 }
@@ -162,7 +176,9 @@ export function summarizeOrganizerMoney({ ticketEarnings = 0, walletEntries = []
     processingCount,
     notCounted: naira(reviewK),
     notCountedCount: reviewCount,
-    overWithdrawn: withdrawnK > madeK,
+    // Only Paystack-confirmed payouts can exceed earnings now: that means
+    // sales are missing from the records, not that payouts are wrong.
+    overWithdrawn: classified.filter((r) => r.counted === "withdrawn" && r.evidence === "paystack").reduce((t, r) => t + kobo(r.w.amount), 0) > madeK,
     left: leftK == null ? 0 : naira(leftK),
     hasWallet: leftK != null,
     expectedLeft: naira(expectedLeftK),
@@ -265,11 +281,12 @@ export async function getOrganizerMoneyRecords(organizerId) {
       date: e.createdAt, reference: e.reference, description: e.description || "",
       kind: walletEntryKind(e), sign: e.type === "DEBIT" ? -1 : 1, amount: e.amount,
     })),
-    withdrawals: classified.map(({ w, counted, evidence, reason, duplicateOf }) => ({
+    withdrawals: classified.map(({ w, counted, evidence, heldBackEvidence, reason, duplicateOf }) => ({
       date: w.paidAt || w.approvedAt || w.createdAt, requestedAt: w.createdAt, id: String(w._id),
       status: withdrawalDisplayStatus(w), storedStatus: w.status, counted, evidence, reason, duplicateOf: duplicateOf || "",
-      // Only an unconfirmed old request can be settled by an admin from here.
-      canReconcile: counted === "review",
+      // Settled from here: anything held for review, except a payout an admin
+      // recorded (that already took the money from the wallet).
+      canReconcile: counted === "review" && heldBackEvidence !== "recorded",
       channel: hasPaystackPayout(w) ? "Paystack transfer" : MONEY_STATUSES.includes(w.status) ? "Manual (outside Paystack)" : "",
       paystackReference: w.paystackReference || "", bank: w.bankDetails?.bankName || "",
       accountLast4: String(w.bankDetails?.accountNumber || "").slice(-4),
