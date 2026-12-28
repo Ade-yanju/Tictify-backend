@@ -6,6 +6,14 @@ import { sendUtilityTemplate } from "./whatsapp.service.js";
 import PostEventReport from "../models/PostEventReport.js";
 import User from "../models/User.js";
 
+/* The day-before reminder email is off by default to save the free email
+   quota for ticket emails. Set EVENT_REMINDER_EMAILS=on to turn it back on.
+   The WhatsApp reminder still goes out. Events handled while it is off are
+   marked done, so turning it on later never re-sends old reminders. */
+export function reminderEmailsEnabled() {
+  return String(process.env.EVENT_REMINDER_EMAILS || "").trim().toLowerCase() === "on";
+}
+
 export async function sendUpcomingEventReminders() {
   const now = Date.now();
   const events = await Event.find({ status: "LIVE", date: { $gte: new Date(now + 23 * 3600000), $lte: new Date(now + 25 * 3600000) } }).lean();
@@ -13,7 +21,7 @@ export async function sendUpcomingEventReminders() {
     if (await EventReminder.exists({ event: event._id })) continue;
     const guests = await Ticket.distinct("buyerEmail", { event: event._id });
     const phones = await Ticket.distinct("waPhone", { event: event._id, waPhone: { $exists: true, $ne: "" } });
-    await Promise.all(guests.map(email => sendEmail({ to: email, subject: `Reminder: ${event.title} is tomorrow`, html: `<p>Your event <strong>${event.title}</strong> is tomorrow.</p><p>We look forward to seeing you there. Keep your QR ticket ready for entry.</p>` })));
+    if (reminderEmailsEnabled()) await Promise.all(guests.map(email => sendEmail({ to: email, subject: `Reminder: ${event.title} is tomorrow`, html: `<p>Your event <strong>${event.title}</strong> is tomorrow.</p><p>We look forward to seeing you there. Keep your QR ticket ready for entry.</p>` })));
     await Promise.all(phones.map(phone => sendUtilityTemplate(phone, [event.title])));
     await EventReminder.create({ event: event._id });
   }
