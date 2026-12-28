@@ -63,6 +63,19 @@ const userSchema = new mongoose.Schema(
     verifyOtpHash: { type: String, select: false },
     verifyOtpExpires: { type: Date, select: false },
     verifyOtpAttempts: { type: Number, default: 0, select: false },
+
+    /* Raised on every password change: tokens signed with an older value
+       are refused, so a stolen login dies when the password changes. */
+    tokenVersion: { type: Number, default: 0 },
+
+    /* Per-account lockout: wrong passwords in a row, from any address */
+    loginFailures: { type: Number, default: 0, select: false },
+    loginLockedUntil: { type: Date, select: false },
+
+    /* Admin login code (second step after the password) */
+    adminOtpHash: { type: String, select: false },
+    adminOtpExpires: { type: Date, select: false },
+    adminOtpAttempts: { type: Number, default: 0, select: false },
   },
   { timestamps: true }
 );

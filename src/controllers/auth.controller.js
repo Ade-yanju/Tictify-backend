@@ -3,6 +3,7 @@ import Ambassador from "../models/Ambassador.js";
 import bcrypt from "bcryptjs";
 import { sendEmail } from "../services/email.service.js";
 import { normalizeWhatsApp } from "../utils/phone.js";
+import { signUserToken } from "../utils/sessionToken.js";
 
 /* =====================================================
    EMAIL VERIFICATION HELPERS (OTP at signup)
@@ -66,9 +67,76 @@ function welcomeEmailHtml(name) {
 
 /* Same claims + lifetime as a successful login */
 function issueToken(user) {
-  return jwt.sign({ id: user._id, role: user.role }, process.env.JWT_SECRET, {
-    expiresIn: "7d",
-  });
+  return signUserToken(user);
+}
+
+/* ---------- Per-account lockout ----------
+   The IP limit alone lets someone with many addresses keep guessing one
+   account. After LOGIN_MAX_FAILURES wrong passwords in a row, from any
+   address, the account refuses logins for LOGIN_LOCK_MS. A correct
+   password or a password reset clears the count. */
+export const LOGIN_MAX_FAILURES = 10;
+export const LOGIN_LOCK_MS = 15 * 60 * 1000;
+
+export function lockMessage(lockedUntil, now = Date.now()) {
+  const minutes = Math.max(1, Math.ceil((new Date(lockedUntil).getTime() - now) / 60000));
+  return `Too many wrong passwords. This account is locked for ${minutes} more minute${minutes === 1 ? "" : "s"}. You can also reset your password.`;
+}
+
+async function recordLoginFailure(userId) {
+  const updated = await User.findOneAndUpdate(
+    { _id: userId },
+    { $inc: { loginFailures: 1 } },
+    { new: true, projection: { loginFailures: 1 } },
+  ).select("+loginFailures");
+  if ((updated?.loginFailures || 0) >= LOGIN_MAX_FAILURES) {
+    const until = new Date(Date.now() + LOGIN_LOCK_MS);
+    await User.updateOne(
+      { _id: userId },
+      { $set: { loginFailures: 0, loginLockedUntil: until } },
+    );
+    console.warn(`LOGIN LOCK: account ${userId} locked until ${until.toISOString()}`);
+    return until;
+  }
+  return null;
+}
+
+/* ---------- Admin login code (second step) ----------
+   An admin password alone no longer gives a session. The server emails a
+   6-digit code and returns a short-lived "challenge" token that can only
+   be swapped for a session together with that code. Set ADMIN_2FA=off on
+   the server only as an emergency, e.g. if email delivery is down. */
+const ADMIN_OTP_TTL_MS = 10 * 60 * 1000;
+const ADMIN_OTP_MAX_ATTEMPTS = 5;
+const ADMIN_CHALLENGE = "admin-login";
+
+export function adminTwoFactorEnabled() {
+  return String(process.env.ADMIN_2FA || "").trim().toLowerCase() !== "off";
+}
+
+function adminCodeEmailHtml(name, otp) {
+  return `
+    <div style="font-family:sans-serif;max-width:600px;margin:auto;padding:30px;background:#f9fafb;border-radius:16px;">
+      <h2 style="color:#1a1a1a;margin-top:0;">Your Tictify admin login code</h2>
+      <p style="color:#555;line-height:1.7;">Hi ${name}, someone just signed in to the Tictify admin account with the correct password. Enter this code to finish signing in:</p>
+      <div style="text-align:center;background:#fff;padding:18px;border-radius:12px;margin:16px 0;">
+        <p style="margin:0 0 6px;color:#888;font-size:12px;">ADMIN LOGIN CODE (expires in 10 minutes)</p>
+        <p style="margin:0;font-size:32px;font-weight:800;letter-spacing:8px;color:#1a1a1a;">${otp}</p>
+      </div>
+      <p style="color:#b42318;line-height:1.7;"><strong>If this wasn&#39;t you, change the admin password now.</strong> Someone knows it.</p>
+    </div>
+  `;
+}
+
+function userPayload(user) {
+  return {
+    id: user._id,
+    name: user.name,
+    role: user.role,
+    affiliateCode: user.affiliateCode || null,
+    whatsapp: user.whatsapp || null,
+    avatar: user.avatar || null,
+  };
 }
 
 export const register = async (req, res) => {
@@ -224,17 +292,33 @@ import jwt from "jsonwebtoken";
 
 export const login = async (req, res) => {
   try {
-    const { password } = req.body;
-    const email = String(req.body.email || "").trim().toLowerCase();
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    if (!email || !password) {
+      return res.status(401).json({ message: "Invalid credentials" });
+    }
 
-    const user = await User.findOne({ email, isActive: true }).select("+passwordHash +verifyOtpHash +verifyOtpExpires +verifyOtpAttempts");
+    const user = await User.findOne({ email, isActive: true }).select("+passwordHash +verifyOtpHash +verifyOtpExpires +verifyOtpAttempts +loginFailures +loginLockedUntil");
     if (!user) {
       return res.status(401).json({ message: "Invalid credentials" });
     }
 
+    /* Checked before the password, so a locked account costs no hashing */
+    if (user.loginLockedUntil && user.loginLockedUntil > new Date()) {
+      return res.status(429).json({ locked: true, message: lockMessage(user.loginLockedUntil) });
+    }
+
     const isMatch = await bcrypt.compare(password, user.passwordHash);
     if (!isMatch) {
+      const lockedUntil = await recordLoginFailure(user._id);
+      if (lockedUntil) {
+        return res.status(429).json({ locked: true, message: lockMessage(lockedUntil) });
+      }
       return res.status(401).json({ message: "Invalid credentials" });
+    }
+
+    if (user.loginFailures || user.loginLockedUntil) {
+      await User.updateOne({ _id: user._id }, { $set: { loginFailures: 0 }, $unset: { loginLockedUntil: 1 } });
     }
 
     /* Correct password but unverified email → no token. Email a fresh
@@ -255,29 +339,107 @@ export const login = async (req, res) => {
       });
     }
 
-    const token = jwt.sign(
-      {
-        id: user._id,
-        role: user.role,
-      },
-      process.env.JWT_SECRET,
-      { expiresIn: "7d" }
-    );
+    /* Admins: password is only step one — email a code */
+    if (user.role === "admin" && adminTwoFactorEnabled()) {
+      const otp = String(crypto.randomInt(100000, 1000000));
+      await User.updateOne(
+        { _id: user._id },
+        {
+          $set: {
+            adminOtpHash: crypto.createHash("sha256").update(otp).digest("hex"),
+            adminOtpExpires: new Date(Date.now() + ADMIN_OTP_TTL_MS),
+            adminOtpAttempts: 0,
+          },
+        },
+      );
+      const sent = await sendEmail({
+        to: user.email,
+        subject: "Your Tictify admin login code",
+        html: adminCodeEmailHtml(user.name, otp),
+      });
+      if (sent?.success === false) {
+        console.error("ADMIN LOGIN CODE EMAIL FAILED:", sent.message);
+        return res.status(503).json({
+          message: "We couldn't email your admin login code. Try again in a few minutes.",
+        });
+      }
+      const challenge = jwt.sign(
+        { id: user._id, purpose: ADMIN_CHALLENGE, tv: user.tokenVersion || 0 },
+        process.env.JWT_SECRET,
+        { expiresIn: "10m" },
+      );
+      return res.status(403).json({
+        requiresAdminCode: true,
+        challenge,
+        message: `We emailed a 6-digit login code to ${user.email}. Enter it to finish signing in.`,
+      });
+    }
 
-    return res.json({
-      token,
-      user: {
-        id: user._id,
-        name: user.name,
-        role: user.role,
-        affiliateCode: user.affiliateCode || null,
-        whatsapp: user.whatsapp || null,
-        avatar: user.avatar || null,
-      },
-    });
+    return res.json({ token: signUserToken(user), user: userPayload(user) });
   } catch (error) {
     console.error("LOGIN ERROR:", error);
     res.status(500).json({ message: "Login failed" });
+  }
+};
+
+/* =====================================================
+   ADMIN LOGIN CODE — POST /api/auth/admin-verify
+   { challenge, code } → a 12-hour admin session
+===================================================== */
+export const verifyAdminLogin = async (req, res) => {
+  try {
+    const challenge = typeof req.body?.challenge === "string" ? req.body.challenge : "";
+    const code = String(req.body?.code ?? "").trim();
+    if (!/^\d{6}$/.test(code)) {
+      return res.status(400).json({ message: "Enter the 6-digit code from your email" });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(challenge, process.env.JWT_SECRET);
+    } catch {
+      return res.status(401).json({ expired: true, message: "This sign-in has expired. Enter your password again." });
+    }
+    if (decoded?.purpose !== ADMIN_CHALLENGE) {
+      return res.status(401).json({ expired: true, message: "This sign-in has expired. Enter your password again." });
+    }
+
+    const user = await User.findOne({ _id: decoded.id, isActive: true, role: "admin" })
+      .select("+adminOtpHash +adminOtpExpires +adminOtpAttempts");
+    if (!user || (decoded.tv || 0) !== (user.tokenVersion || 0) || !user.adminOtpHash || !user.adminOtpExpires) {
+      return res.status(401).json({ expired: true, message: "This sign-in has expired. Enter your password again." });
+    }
+    if (user.adminOtpExpires < new Date()) {
+      return res.status(401).json({ expired: true, message: "The code expired. Enter your password again for a new one." });
+    }
+    if ((user.adminOtpAttempts || 0) >= ADMIN_OTP_MAX_ATTEMPTS) {
+      return res.status(401).json({ expired: true, message: "Too many wrong codes. Enter your password again for a new one." });
+    }
+
+    const hash = crypto.createHash("sha256").update(code).digest("hex");
+    const ok =
+      hash.length === user.adminOtpHash.length &&
+      crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(user.adminOtpHash));
+    if (!ok) {
+      const attempts = (user.adminOtpAttempts || 0) + 1;
+      await User.updateOne({ _id: user._id }, { $set: { adminOtpAttempts: attempts } });
+      const left = ADMIN_OTP_MAX_ATTEMPTS - attempts;
+      if (left <= 0) {
+        return res.status(401).json({ expired: true, message: "Too many wrong codes. Enter your password again for a new one." });
+      }
+      return res.status(400).json({ message: `Wrong code — ${left} attempt${left === 1 ? "" : "s"} left` });
+    }
+
+    /* One use only */
+    await User.updateOne(
+      { _id: user._id },
+      { $unset: { adminOtpHash: 1, adminOtpExpires: 1 }, $set: { adminOtpAttempts: 0 } },
+    );
+    console.warn(`ADMIN LOGIN: ${user.email} signed in from ${req.ip}`);
+    return res.json({ token: signUserToken(user), user: userPayload(user) });
+  } catch (error) {
+    console.error("ADMIN VERIFY ERROR:", error);
+    return res.status(500).json({ message: "Could not check the code. Try again." });
   }
 };
 
@@ -341,6 +503,13 @@ export const verifyEmail = async (req, res) => {
     user.verifyOtpExpires = undefined;
     user.verifyOtpAttempts = 0;
     await user.save();
+
+    /* Admins must always pass the admin login code step */
+    if (user.role === "admin") {
+      return res.status(403).json({
+        message: "Email confirmed. Sign in again to get your admin login code.",
+      });
+    }
 
     // 📧 Welcome email now that the address is confirmed (async)
     sendEmail({
@@ -473,6 +642,10 @@ export const resetPassword = async (req, res) => {
     user.passwordHash = await bcrypt.hash(password, 12);
     user.resetTokenHash = undefined;
     user.resetTokenExp = undefined;
+    /* Logs out every device that used the old password */
+    user.tokenVersion = (user.tokenVersion || 0) + 1;
+    user.loginFailures = 0;
+    user.loginLockedUntil = undefined;
     await user.save();
 
     return res.json({ message: "Password updated — you can log in now." });

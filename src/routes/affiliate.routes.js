@@ -1,6 +1,5 @@
 import express from "express";
 import crypto from "crypto";
-import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
 import rateLimit from "express-rate-limit";
 import { authenticate } from "../middlewares/auth.middleware.js";
@@ -12,6 +11,7 @@ import WalletTransaction from "../models/WalletTransaction.js";
 import AffiliateSignup from "../models/AffiliateSignup.js";
 import { sendEmail } from "../services/email.service.js";
 import { readPage, paginate } from "../utils/pagination.js";
+import { signUserToken } from "../utils/sessionToken.js";
 
 const router = express.Router();
 
@@ -182,7 +182,10 @@ router.get("/join/callback", async (req, res) => {
       `,
     }).catch(() => {});
 
-    const token = jwt.sign({ id: user._id, role: user.role }, process.env.JWT_SECRET, { expiresIn: "7d" });
+    /* An admin who also joins as an affiliate must still pass the admin
+       login code, so no session is handed out here. */
+    if (user.role === "admin") return res.redirect(`${FRONTEND}/login`);
+    const token = signUserToken(user);
     return res.redirect(`${FRONTEND}/affiliate/dashboard?affiliate_token=${encodeURIComponent(token)}`);
   } catch (err) {
     console.error("AFFILIATE CALLBACK ERROR:", err);

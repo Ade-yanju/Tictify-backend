@@ -11,7 +11,8 @@ const router = express.Router();
 
 function authorized(req) {
   const configured = process.env.CRON_SECRET;
-  const supplied = req.get("x-cron-secret") || req.query.secret;
+  /* Header only: secrets in a web address end up in access logs */
+  const supplied = req.get("x-cron-secret");
   if (!configured || !supplied) return false;
   return supplied.length === configured.length && crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(configured));
 }

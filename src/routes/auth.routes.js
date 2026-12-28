@@ -3,6 +3,7 @@ import rateLimit from "express-rate-limit";
 import {
   register,
   login,
+  verifyAdminLogin,
   verifyEmail,
   resendVerification,
   forgotPassword,
@@ -33,6 +34,7 @@ const resendLimiter = rateLimit({
 
 router.post("/register", authLimiter, register);
 router.post("/login", authLimiter, login);
+router.post("/admin-verify", authLimiter, verifyAdminLogin);
 router.post("/verify-email", authLimiter, verifyEmail);
 router.post("/resend-verification", resendLimiter, resendVerification);
 router.post("/forgot-password", authLimiter, forgotPassword);

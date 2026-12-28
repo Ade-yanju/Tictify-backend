@@ -5,6 +5,8 @@ import "dotenv/config";
 import express from "express";
 import mongoose from "mongoose";
 import cors from "cors";
+import { queryGuard } from "./middlewares/queryGuard.middleware.js";
+import { securityHeaders, overallLimiter } from "./middlewares/security.middleware.js";
 
 import authRoutes from "./routes/auth.routes.js";
 import dashboardRoutes from "./routes/dashboard.routes.js";
@@ -48,6 +50,8 @@ const app = express();
    on every rate-limited route (breaking register/login in prod)
    and counts all users as one IP. */
 app.set("trust proxy", 1);
+app.disable("x-powered-by");
+app.use(securityHeaders);
 
 /* ================= CORS ================= */
 const allowedOrigins = [
@@ -71,6 +75,10 @@ app.use(
     credentials: true,
   }),
 );
+/* Overall flood limit, after CORS so a refusal still reaches the page
+   with a readable message (see security.middleware) */
+app.use(overallLimiter);
+
 /* Webhooks need the RAW body for HMAC signature verification —
    this must be registered BEFORE express.json() or the signature
    check receives a parsed object and always fails. */
@@ -79,6 +87,8 @@ app.use("/api/payments/webhook", express.raw({ type: "application/json" }));
 app.use("/api/whatsapp/webhook", express.raw({ type: "application/json" }));
 
 app.use(express.json({ limit: "1mb" }));
+/* Strip database operators ("$" keys) from every body and query string */
+app.use(queryGuard);
 
 /* Version-stamped health check — proves which build is serving */
 app.get("/api/health", (req, res) =>

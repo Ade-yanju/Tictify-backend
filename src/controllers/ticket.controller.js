@@ -345,13 +345,22 @@ export const emailMyTickets = async (req, res) => {
 ===================================================== */
 export const sendTicketViaEmail = async (req, res) => {
   try {
-    const { reference } = req.body;
-    const email = String(req.body.email || "").trim().toLowerCase();
+    /* Force both inputs to plain text: an object here would turn the
+       exact lookup below into a database pattern search. */
+    const reference =
+      typeof req.body?.reference === "string" ? req.body.reference.trim() : "";
+    const email =
+      typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
 
     if (!email || !reference) {
       return res
         .status(400)
         .json({ message: "Email and Reference are required" });
+    }
+    if (reference.length > 200 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res
+        .status(400)
+        .json({ message: "Enter a valid email and ticket reference" });
     }
 
     // 1. Fetch ticket & event data

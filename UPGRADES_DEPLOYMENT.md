@@ -47,3 +47,17 @@ Before launch, verify the complete Paystack sandbox flow: initial deposit,
 partial balance payment, final balance payment and QR creation, duplicate
 webhook/callback delivery, abandoned payment, deadline expiry, and event
 cancellation.
+
+## Security settings
+
+- **Admin login code.** An admin signing in gets a 6-digit code by email
+  after the password; the session lasts 12 hours. If email delivery is down
+  and an admin is locked out, set `ADMIN_2FA=off` on Render, sign in, fix
+  email, then remove the setting.
+- **Cron secret.** Only the `x-cron-secret` header is accepted. A
+  `?secret=` in the web address is refused.
+- **Account lockout.** 10 wrong passwords in a row lock an account for 15
+  minutes. A password reset unlocks it and logs out every device.
+- **Creating an admin.** `src/scripts/seedAdmin.js` has no built-in
+  password: run it with `ADMIN_EMAIL` and `ADMIN_PASSWORD` (14+ characters).
+- **Event reminder email** is off unless `EVENT_REMINDER_EMAILS=on`.

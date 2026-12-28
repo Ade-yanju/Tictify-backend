@@ -1,5 +1,6 @@
 import jwt from "jsonwebtoken";
 import User from "../models/User.js";
+import { tokenRejection } from "../utils/sessionToken.js";
 
 /* =====================================================
    TOKEN EXTRACTOR — Bearer header + cookie fallback
@@ -54,6 +55,9 @@ export const authenticate = async (req, res, next) => {
     if (!user) {
       return res.status(401).json({ message: "User no longer exists." });
     }
+
+    const rejected = tokenRejection(decoded, user);
+    if (rejected) return res.status(401).json({ message: rejected });
 
     if (!user.isActive) {
       return res
@@ -122,7 +126,7 @@ export const optionalAuth = async (req, res, next) => {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
     const user = await User.findById(decoded.id).select("-passwordHash");
 
-    if (user && user.isActive) {
+    if (user && user.isActive && !tokenRejection(decoded, user)) {
       req.user = {
         _id: user._id,
         id: user._id,

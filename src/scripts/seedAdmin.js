@@ -14,11 +14,25 @@ async function seedAdmin() {
     process.exit();
   }
 
-  const passwordHash = await bcrypt.hash("Admin@123", 10);
+  /* No built-in password: a default one in the code is public to anyone
+     who can read the repository. Run with
+       ADMIN_EMAIL=you@example.com ADMIN_PASSWORD=... node src/scripts/seedAdmin.js */
+  const email = String(process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+  const password = String(process.env.ADMIN_PASSWORD || "");
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    console.error("Set ADMIN_EMAIL to the admin's real email address.");
+    process.exit(1);
+  }
+  if (password.length < 14 || password === "Admin@123") {
+    console.error("Set ADMIN_PASSWORD to a unique password of at least 14 characters.");
+    process.exit(1);
+  }
+
+  const passwordHash = await bcrypt.hash(password, 12);
 
   await User.create({
     name: "System Admin",
-    email: "admin@tictify.com",
+    email,
     passwordHash,
     role: "admin",
   });

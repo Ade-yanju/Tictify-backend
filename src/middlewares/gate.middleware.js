@@ -1,6 +1,7 @@
 import jwt from "jsonwebtoken";
 import GateStaff from "../models/GateStaff.js";
 import User from "../models/User.js";
+import { tokenRejection } from "../utils/sessionToken.js";
 
 function tokenFromRequest(req) {
   const header = req.headers.authorization;
@@ -32,6 +33,8 @@ export async function authenticateScanAccess(req, res, next) {
       if (!user || !user.isActive) {
         return res.status(401).json({ message: "User no longer exists or is suspended." });
       }
+      const rejected = tokenRejection(decoded, user);
+      if (rejected) return res.status(401).json({ message: rejected });
       req.user = {
         _id: user._id,
         id: user._id,
