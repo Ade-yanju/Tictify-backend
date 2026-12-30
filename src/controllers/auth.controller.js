@@ -705,6 +705,11 @@ export const updateProfile = async (req, res) => {
         });
       }
       updates.whatsapp = whatsapp;
+      /* A number typed here is unproven: it must be re-linked through the
+         bot before it can receive withdrawal codes again. */
+      if (whatsapp !== normalizeWhatsApp(user.whatsapp)) {
+        updates.whatsappVerifiedAt = undefined;
+      }
     }
 
     if (Object.keys(updates).length === 0) {

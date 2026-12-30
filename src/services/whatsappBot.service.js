@@ -32,6 +32,7 @@ import { resolveDiscount } from "../controllers/discount.controller.js";
 import { performScan, transferTicket } from "../controllers/ticket.controller.js";
 import { buildEventSlug, findEventByIdOrSlug, findEventByShortCode } from "../utils/resolveEvent.js";
 import { normalizeWhatsApp } from "../utils/phone.js";
+import { codeReplyForWhatsApp } from "./withdrawalCode.service.js";
 
 /* =====================================================
    WHATSAPP BOT — THE BRAIN
@@ -404,6 +405,13 @@ export async function handleIncoming(phone, message, transport) {
 
     /* Global escape hatches work from ANY state */
     const lower = input.toLowerCase();
+
+    /* "CODE": a fresh withdrawal code, from any state, but only to the
+       organizer's verified number (see services/withdrawalCode.service).
+       Works when email is down, because they messaged us first. */
+    if (["code", "otp", "withdrawal code"].includes(lower)) {
+      return t.send(phone, await codeReplyForWhatsApp(phone));
+    }
     if (["menu", "hi", "hello", "hey", "start"].includes(lower) || input === "") {
       clearOtpFields(session);
       await setSession(session, "MENU", {});
@@ -2147,7 +2155,7 @@ async function handleWdName(session, input, t, phone) {
 
 async function handleWdOtp(session, input, t, phone) {
   if (!/^\d{6}$/.test(input)) {
-    return t.send(phone, `Enter the 6-digit code from your email, or type *menu* to cancel.`);
+    return t.send(phone, `Enter the 6-digit code from your email or WhatsApp, or type *menu* to cancel. No code? Type *code* for a new one.`);
   }
   const result = await callJsonController(confirmWithdrawal, {
     userId: session.organizerUser,

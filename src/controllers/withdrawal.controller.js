@@ -11,7 +11,14 @@ import {
   getPaystackBanks,
   resolvePaystackAccount,
 } from "../services/paystack.service.js";
-import { sendEmail } from "../services/email.service.js";
+import {
+  CODE_TTL_MS,
+  deliverWithdrawalCode,
+  deliveryMessage,
+  hashCode,
+  newCode,
+  refreshWithdrawalCode,
+} from "../services/withdrawalCode.service.js";
 import User from "../models/User.js";
 import { createNotification } from "../services/notification.service.js";
 import { IN_FLIGHT_WITHDRAWAL_FILTER, withdrawalDisplayStatus } from "../utils/withdrawalStatus.js";
@@ -211,7 +218,7 @@ export const requestWithdrawal = async (req, res) => {
       { status: "EXPIRED" },
     );
 
-    const otp = String(crypto.randomInt(100000, 1000000));
+    const otp = newCode();
     const withdrawal = await Withdrawal.create({
       organizer: userId,
       amount,
@@ -224,8 +231,8 @@ export const requestWithdrawal = async (req, res) => {
         accountName: verifiedAccountName,
       },
       status: "AWAITING_OTP",
-      otpHash: crypto.createHash("sha256").update(otp).digest("hex"),
-      otpExpires: new Date(Date.now() + 10 * 60 * 1000),
+      otpHash: hashCode(otp),
+      otpExpires: new Date(Date.now() + CODE_TTL_MS),
       otpAttempts: 0,
     });
 
@@ -233,10 +240,10 @@ export const requestWithdrawal = async (req, res) => {
       withdrawal,
       "AWAITING_OTP",
       "Confirm your withdrawal",
-      "A withdrawal request of ₦" + amount.toLocaleString() + " is waiting for your email confirmation.",
+      "A withdrawal request of ₦" + amount.toLocaleString() + " is waiting for your confirmation code.",
     );
 
-    const account = await User.findById(userId).select("email name");
+    const account = await User.findById(userId).select("email name whatsapp whatsappVerifiedAt");
 
     // has this bank account been used before? (new destinations get a louder warning)
     const usedBefore = await Withdrawal.findOne({
@@ -246,32 +253,21 @@ export const requestWithdrawal = async (req, res) => {
       "bankDetails.accountNumber": accountNumber,
     });
 
-    sendEmail({
-      to: account.email,
-      subject: `Confirm your withdrawal — code ${otp}`,
-      html: `
-        <div style="font-family:sans-serif;max-width:600px;margin:auto;padding:30px;background:#f9fafb;border-radius:16px;">
-          <h2 style="color:#1a1a1a;margin-top:0;">Confirm your withdrawal</h2>
-          <p style="color:#555;line-height:1.7;">You (or someone using your account) requested a payout:</p>
-          <div style="background:#fff;padding:18px 22px;border-radius:12px;border-left:4px solid #E8C96A;margin:16px 0;">
-            <p style="margin:4px 0;"><strong>You receive:</strong> ₦${netAmount.toLocaleString()} <span style="color:#888;">(₦50 stamp duty + ₦50 platform fee)</span></p>
-            <p style="margin:4px 0;"><strong>To:</strong> ${bankName} ····${accountNumber.slice(-4)} (${verifiedAccountName})</p>
-          </div>
-          ${usedBefore ? "" : `<p style="color:#B00020;font-weight:bold;">⚠️ This bank account has never been used on your Tictify account before.</p>`}
-          <div style="text-align:center;background:#fff;padding:18px;border-radius:12px;margin:16px 0;">
-            <p style="margin:0 0 6px;color:#888;font-size:12px;">YOUR CONFIRMATION CODE (expires in 10 minutes)</p>
-            <p style="margin:0;font-size:32px;font-weight:800;letter-spacing:8px;color:#1a1a1a;">${otp}</p>
-          </div>
-          <p style="color:#B00020;font-size:13px;line-height:1.7;"><strong>Didn't request this?</strong> Do NOT share this code. Change your password immediately (Forgot password on the login page) and contact tictify@gmail.com — no money leaves your wallet without this code.</p>
-        </div>
-      `,
-    }).catch((e) => console.error("Withdrawal OTP email failed:", e.message));
+    /* Code goes to email AND the verified WhatsApp number at once, so an
+       email outage can't block payouts (services/withdrawalCode.service) */
+    const delivery = await deliverWithdrawalCode({
+      user: account,
+      code: otp,
+      withdrawal,
+      usedBefore: Boolean(usedBefore),
+    });
 
-    const masked = account.email.replace(/^(..).*(@.*)$/, "$1•••$2");
     return res.status(201).json({
       requiresOtp: true,
       withdrawalId: withdrawal._id,
-      message: `We sent a 6-digit confirmation code to ${masked}. Enter it to release the payout.`,
+      message: deliveryMessage(delivery),
+      codeSentTo: { email: delivery.email, whatsapp: delivery.whatsapp },
+      whatsappLinked: delivery.whatsappLinked,
       netAmount,
       transferFee: fee,
       otpExpiresAt: withdrawal.otpExpires.toISOString(),
@@ -281,6 +277,43 @@ export const requestWithdrawal = async (req, res) => {
     return res
       .status(500)
       .json({ message: "Could not process withdrawal request" });
+  }
+};
+
+/* =====================================================
+   RESEND CODE — POST /withdrawals/:withdrawalId/resend-code
+   A fresh code on every channel (email + verified WhatsApp)
+===================================================== */
+export const resendWithdrawalCode = async (req, res) => {
+  try {
+    const result = await refreshWithdrawalCode({
+      organizerId: req.user.id,
+      withdrawalId: req.params.withdrawalId,
+    });
+    if (!result.ok) return res.status(result.status).json({ message: result.message });
+
+    const account = await User.findById(req.user.id).select("email name whatsapp whatsappVerifiedAt");
+    const usedBefore = await Withdrawal.exists({
+      organizer: req.user.id,
+      _id: { $ne: result.withdrawal._id },
+      status: { $in: ["PENDING", "PROCESSING", "APPROVED", "SUCCESS", "PAID"] },
+      "bankDetails.accountNumber": result.withdrawal.bankDetails?.accountNumber,
+    });
+    const delivery = await deliverWithdrawalCode({
+      user: account,
+      code: result.code,
+      withdrawal: result.withdrawal,
+      usedBefore: Boolean(usedBefore),
+    });
+    return res.json({
+      message: deliveryMessage(delivery),
+      codeSentTo: { email: delivery.email, whatsapp: delivery.whatsapp },
+      whatsappLinked: delivery.whatsappLinked,
+      otpExpiresAt: result.withdrawal.otpExpires.toISOString(),
+    });
+  } catch (err) {
+    console.error("WITHDRAWAL RESEND CODE ERROR:", err);
+    return res.status(500).json({ message: "Could not send a new code. Try again." });
   }
 };
 

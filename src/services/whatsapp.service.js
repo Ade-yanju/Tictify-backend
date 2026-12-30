@@ -110,6 +110,34 @@ export async function sendUtilityTemplate(to, bodyParameters = []) {
   return postMessage({ messaging_product: "whatsapp", to: String(to), type: "template", template: { name, language: { code: language }, components: [{ type: "body", parameters: bodyParameters.map(text => ({ type: "text", text: String(text) })) }] } });
 }
 
+/* Approved "authentication" template carrying a one-time code. Unlike a
+   normal chat message, Meta delivers it even when the person hasn't
+   messaged us in the last 24 hours. Create it in WhatsApp Manager
+   (category Authentication, "Copy code" button) and set
+   WHATSAPP_OTP_TEMPLATE_NAME (and _LANGUAGE if not en_US). */
+export function codeTemplateConfigured() {
+  return Boolean(String(process.env.WHATSAPP_OTP_TEMPLATE_NAME || "").trim());
+}
+
+export async function sendCodeTemplate(to, code) {
+  const name = String(process.env.WHATSAPP_OTP_TEMPLATE_NAME || "").trim();
+  const language = process.env.WHATSAPP_OTP_TEMPLATE_LANGUAGE || "en_US";
+  if (!name) return { success: false, message: "WhatsApp code template not configured" };
+  return postMessage({
+    messaging_product: "whatsapp",
+    to: String(to),
+    type: "template",
+    template: {
+      name,
+      language: { code: language },
+      components: [
+        { type: "body", parameters: [{ type: "text", text: String(code) }] },
+        { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: String(code) }] },
+      ],
+    },
+  });
+}
+
 /* =====================================================
    INTERACTIVE MESSAGES (tappable buttons / lists)
    Every id doubles as the typed input the bot's state

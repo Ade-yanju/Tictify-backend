@@ -41,6 +41,9 @@ const withdrawalSchema = new mongoose.Schema(
        the ACCOUNT email must be entered before any money moves */
     otpHash: { type: String, select: false },
     otpExpires: { type: Date, select: false },
+    /* Fresh codes issued for this withdrawal after the first (website
+       "Resend code" or CODE on WhatsApp); capped to stop code farming */
+    otpResends: { type: Number, default: 0 },
     otpAttempts: { type: Number, default: 0 }, // set when Paystack reports transfer.failed/reversed
 
     bankDetails: {
