@@ -15,6 +15,13 @@ import {
   adUploadMiddleware,
 } from "../controllers/ad.controller.js";
 import {
+  adminList as adminListBillboard,
+  adminApprove as adminApproveBillboard,
+  adminReject as adminRejectBillboard,
+  adminUpdate as adminUpdateBillboard,
+  adminRecheckPayment as adminRecheckBillboard,
+} from "../controllers/billboard.controller.js";
+import {
   getAdminOrganizers,
   getAdminOrganizerMoney,
   postAdminManualPayout,
@@ -57,6 +64,13 @@ router.post("/ads", authenticate, adminOnly, adminCreateAd);
 router.post("/ads/upload", authenticate, adminOnly, adUploadMiddleware, adminUploadAdImage);
 router.patch("/ads/:id", authenticate, adminOnly, adminUpdateAd);
 router.delete("/ads/:id", authenticate, adminOnly, adminDeleteAd);
+
+/* Paid top-of-page billboard bookings */
+router.get("/billboard", authenticate, adminOnly, adminListBillboard);
+router.post("/billboard/:id/approve", authenticate, adminOnly, adminApproveBillboard);
+router.post("/billboard/:id/reject", authenticate, adminOnly, adminRejectBillboard);
+router.post("/billboard/:id/recheck", authenticate, adminOnly, adminRecheckBillboard);
+router.patch("/billboard/:id", authenticate, adminOnly, adminUpdateBillboard);
 router.post("/reconcile-pending", authenticate, adminOnly, adminReconcilePending);
 
 /* ================= ORGANIZERS ================= */

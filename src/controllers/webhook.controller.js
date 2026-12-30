@@ -17,6 +17,7 @@ import {
 } from "../services/whatsapp.service.js";
 import { isEventSalesOrganizer } from "../services/eventCohost.service.js";
 import { invalidateRevenueCache } from "../services/paystackRevenue.service.js";
+import { markBookingPaid } from "../services/billboard.service.js";
 import { alertAdmins, reviewTransferApproval, withdrawalIdFromReference } from "../services/payoutGuard.service.js";
 import {
   processInstallmentPayment,
@@ -315,6 +316,16 @@ export const handlePaymentWebhook = async (req, res) => {
     }
 
     const reference = payload?.data?.reference;
+
+    /* Billboard advert bookings (TFAD-…) are not ticket orders */
+    if (typeof reference === "string" && reference.startsWith("TFAD-")) {
+      session.endSession();
+      const d = payload.data || {};
+      await markBookingPaid(reference, {
+        amountKobo: d.amount, currency: d.currency, channel: d.channel, transactionId: d.id, paidAt: d.paid_at || d.paidAt,
+      });
+      return res.status(200).send("ok");
+    }
 
     if (!reference || !reference.startsWith("TICTIFY-")) {
       console.error("❌ Missing or unrecognised reference");

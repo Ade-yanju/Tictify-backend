@@ -17,6 +17,7 @@
 import Payment from "../models/Payment.js";
 import InstallmentPlan from "../models/InstallmentPlan.js";
 import AffiliateSignup from "../models/AffiliateSignup.js";
+import BillboardBooking from "../models/BillboardBooking.js";
 import Withdrawal from "../models/Withdrawal.js";
 import {
   getAllPaystackTransactions,
@@ -68,6 +69,7 @@ export function buildRevenueBreakdown({
   paymentsByRef = new Map(),
   plansById = new Map(),
   signupsByRef = new Map(),
+  advertsByRef = new Map(),
   withdrawals = [],
   settlements = [],
   transfers = [],
@@ -86,7 +88,7 @@ export function buildRevenueBreakdown({
     ticketKobo: 0, tictifyKobo: 0, processingKobo: 0,
     heldKobo: 0, membershipKobo: 0, unmatchedKobo: 0, differenceKobo: 0,
     ticketTxFeeKobo: 0, membershipCount: 0, unmatchedCount: 0, recoveredCount: 0,
-    ticketOrders: 0, otherCurrency: 0,
+    ticketOrders: 0, otherCurrency: 0, advertKobo: 0, advertCount: 0,
   };
   const unmatched = [];
   const planPrincipal = new Map();
@@ -146,6 +148,14 @@ export function buildRevenueBreakdown({
       c.membershipKobo += amount;
       c.membershipCount += 1;
       row.kind = "Affiliate membership";
+      continue;
+    }
+    if (advertsByRef.has(String(tx.reference))) {
+      const booking = advertsByRef.get(String(tx.reference));
+      c.advertKobo += amount;
+      c.advertCount += 1;
+      row.kind = "Billboard advert";
+      row.note = [booking.contact?.company, booking.plan?.name].filter(Boolean).join(" · ");
       continue;
     }
     c.unmatchedKobo += amount;
@@ -341,6 +351,7 @@ export function buildRevenueBreakdown({
       paystackFees: naira(c.paystackFeeKobo),
       tictifyFees: naira(c.tictifyKobo),
       ticketRevenue: naira(c.ticketKobo),
+      advertRevenue: naira(c.advertKobo),
       paidToOrganizers: naira(paidToBankKobo),
       settledToOwner: naira(s.settledKobo),
       transferredToOwner: naira(t.paidKobo),
@@ -387,15 +398,17 @@ export function buildRevenueBreakdown({
         processingFeesCharged: naira(c.processingKobo),
         installmentDepositsHeld: naira(c.heldKobo),
         affiliateMemberships: naira(c.membershipKobo),
+        advertBookings: naira(c.advertKobo),
         unmatched: naira(c.unmatchedKobo),
         differenceVsRecords: naira(c.differenceKobo),
       },
       // The identity holds exactly in kobo; exposed so the UI can prove it.
       partsAddUp: c.grossKobo === c.ticketKobo + c.tictifyKobo + c.processingKobo + c.heldKobo
-        + c.membershipKobo + c.unmatchedKobo + c.differenceKobo,
+        + c.membershipKobo + c.advertKobo + c.unmatchedKobo + c.differenceKobo,
       completedInstallmentPlans: completedPlans,
       installmentPlansHeld: heldPlans,
       affiliateMembershipCount: c.membershipCount,
+      advertBookingCount: c.advertCount,
       unmatchedCount: c.unmatchedCount,
       unmatchedPayments: unmatched,
       recoveredOrders: c.recoveredCount,
@@ -515,6 +528,9 @@ async function loadRevenue({ from, to }) {
   const matched = new Set(payments.map((p) => String(p.reference)));
   const signups = await findByChunks(AffiliateSignup, "reference", refs.filter((r) => !matched.has(r)), "reference amount status");
   const signupsByRef = new Map(signups.map((s) => [String(s.reference), s]));
+  const advertRefs = refs.filter((r) => r.startsWith("TFAD-"));
+  const adverts = advertRefs.length ? await findByChunks(BillboardBooking, "reference", advertRefs, "reference amount status contact.company plan.name") : [];
+  const advertsByRef = new Map(adverts.map((b) => [String(b.reference), b]));
   const planIds = [...new Set(payments.map((p) => p.installmentPlan && String(p.installmentPlan)).filter(Boolean))];
   const plans = await findByChunks(InstallmentPlan, "_id", planIds, "status ticketSubtotal platformFee principalDue");
   const plansById = new Map(plans.map((p) => [String(p._id), p]));
@@ -523,7 +539,7 @@ async function loadRevenue({ from, to }) {
   const withdrawalVerdicts = await getWithdrawalVerdicts(organizerIds);
 
   const { evidence, ...breakdown } = buildRevenueBreakdown({
-    transactions: txResult.entries, paymentsByRef, plansById, signupsByRef, withdrawals, withdrawalVerdicts,
+    transactions: txResult.entries, paymentsByRef, plansById, signupsByRef, advertsByRef, withdrawals, withdrawalVerdicts,
     settlements: settlementResult.entries, transfers: transferResult.entries, availableBalance, from, to,
   });
 

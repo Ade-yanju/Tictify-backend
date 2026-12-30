@@ -33,6 +33,8 @@ import pageVisitRoutes from "./routes/pageVisit.routes.js";
 import gateRoutes from "./routes/gate.routes.js";
 import adRoutes from "./routes/ad.routes.js";
 import invitationRoutes from "./routes/invitation.routes.js";
+import billboardRoutes from "./routes/billboard.routes.js";
+import { runBillboardSweep } from "./services/billboard.service.js";
 import PageVisit from "./models/PageVisit.js";
 import Feedback from "./models/Feedback.js";
 import { processPendingPayouts } from "./services/payoutQueue.service.js";
@@ -121,6 +123,7 @@ app.use("/api/page-visits", pageVisitRoutes);
 app.use("/api/gate", gateRoutes);
 app.use("/api/ads", adRoutes);
 app.use("/api/invitations", invitationRoutes);
+app.use("/api/billboard", billboardRoutes);
 
 /* ================= SERVER ================= */
 const PORT = process.env.PORT || 5000;
@@ -153,6 +156,10 @@ setTimeout(
 const REMINDER_SWEEP_MS = 30 * 60 * 1000;
 setInterval(() => sendUpcomingEventReminders().catch(e => console.error("REMINDER SWEEP:", e)), REMINDER_SWEEP_MS);
 setTimeout(() => sendUpcomingEventReminders().catch(e => console.error("REMINDER START:", e)), 30000);
+/* Billboard campaigns: start emails, weekly results, close finished runs */
+const BILLBOARD_SWEEP_MS = 15 * 60 * 1000;
+setInterval(() => runBillboardSweep().catch((e) => console.error("BILLBOARD SWEEP:", e)), BILLBOARD_SWEEP_MS);
+setTimeout(() => runBillboardSweep().catch((e) => console.error("BILLBOARD START:", e)), 75 * 1000);
 const INSTALLMENT_SWEEP_MS = 15 * 60 * 1000;
 setInterval(() => {
   sendInstallmentReminders().catch(e => console.error("INSTALLMENT REMINDER SWEEP:", e));
