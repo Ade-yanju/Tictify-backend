@@ -23,6 +23,9 @@ export function securityHeaders(req, res, next) {
      network in minutes;
    - QR images: Gmail fetches every ticket image through Google's few
      proxy addresses;
+   - ticket look-ups by reference: every buyer's success page checks
+     repeatedly, and a rush from one mobile network must never hide a
+     paid ticket;
    - health and cron: monitoring and scheduled jobs. */
 const UNLIMITED = [
   /^\/api\/webhooks(\/|$)/,
@@ -34,6 +37,7 @@ const UNLIMITED = [
   /^\/api\/tickets\/scan$/,
   /^\/api\/tickets\/gate(\/|$)/,
   /^\/api\/tickets\/qr\//,
+  /^\/api\/tickets\/by-reference\//,
 ];
 
 export function isUnlimitedPath(path) {

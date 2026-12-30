@@ -6,6 +6,7 @@ import Payment from "../models/Payment.js";
 import { findEventByIdOrSlug } from "../utils/resolveEvent.js";
 import { sendEmail } from "../services/email.service.js";
 import { gateStaffEventMatches } from "../middlewares/gate.middleware.js";
+import { referenceCandidates } from "../utils/ticketReference.js";
 
 /* Public base URL of THIS backend — used for QR image links in emails
    (email clients block base64 data-URI images) */
@@ -431,8 +432,7 @@ export const sendTicketViaEmail = async (req, res) => {
 ===================================================== */
 export const getTicketQrImage = async (req, res) => {
   try {
-    const { reference } = req.params;
-    const ticket = await Ticket.findOne({ paymentRef: reference });
+    const ticket = await Ticket.findOne({ paymentRef: { $in: referenceCandidates(req.params.reference) } });
     if (!ticket || !ticket.qrCode) return res.status(404).send("Not found");
 
     const png = await QRCode.toBuffer(ticket.qrCode, {
@@ -443,6 +443,12 @@ export const getTicketQrImage = async (req, res) => {
 
     res.setHeader("Content-Type", "image/png");
     res.setHeader("Cache-Control", "public, max-age=86400, immutable");
+    /* ?download=1 saves it as a file: a plain link download works in
+       more in-app browsers (WhatsApp, Instagram) than a generated PDF */
+    if (req.query?.download) {
+      const safeName = String(ticket.paymentRef).replace(/[^A-Za-z0-9_-]/g, "");
+      res.setHeader("Content-Disposition", `attachment; filename="tictify-ticket-${safeName}.png"`);
+    }
     return res.send(png);
   } catch (err) {
     console.error("QR IMAGE ERROR:", err);
@@ -455,16 +461,18 @@ export const getTicketQrImage = async (req, res) => {
 ===================================================== */
 export const getTicketByReference = async (req, res) => {
   try {
-    const { reference } = req.params;
-    if (!reference) return res.json({ status: "PENDING" });
+    const candidates = referenceCandidates(req.params.reference);
+    if (!candidates.length) return res.json({ status: "PENDING" });
 
-    const ticket = await Ticket.findOne({ paymentRef: reference }).populate(
+    /* Accepts the reference as guests type it (spaces, any case) */
+    const ticket = await Ticket.findOne({ paymentRef: { $in: candidates } }).populate(
       "event",
     );
     if (!ticket || !ticket.qrImage) return res.json({ status: "PENDING" });
 
     return res.json({
       status: "READY",
+      reference: ticket.paymentRef,
       event: {
         title: ticket.event.title,
         date: ticket.event.date,
