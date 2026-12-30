@@ -124,6 +124,7 @@ export async function deliverWithdrawalCode({ user, code, withdrawal, usedBefore
             to: user.email,
             subject: `Confirm your withdrawal — code ${code}`,
             html: codeEmailHtml(details),
+            priority: true, // may use the daily emails kept for withdrawal codes
           }).then((r) => r?.success !== false).catch(() => false),
           false,
         )

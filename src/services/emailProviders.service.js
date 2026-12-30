@@ -1,4 +1,5 @@
 import nodemailer from "nodemailer";
+import { claimSlot, releaseSlot } from "./emailQuota.service.js";
 
 // ============================================
 // EMAIL PROVIDER FACTORY
@@ -374,7 +375,10 @@ function getProvider() {
   return getProviderChain()[0] || null;
 }
 
-export async function sendEmail({ to, subject, html }) {
+/* priority: true marks withdrawal codes (and the WhatsApp link code).
+   Only priority mail may use the last WITHDRAWAL_EMAIL_RESERVE sends of
+   a provider's daily limit — see emailQuota.service.js. */
+export async function sendEmail({ to, subject, html, priority = false }) {
   const chain = getProviderChain();
 
   if (chain.length === 0) {
@@ -401,10 +405,18 @@ export async function sendEmail({ to, subject, html }) {
   const healthy = chain.filter((p) => (cooldowns.get(p.key) || 0) <= now);
   const coolingDown = chain.filter((p) => (cooldowns.get(p.key) || 0) > now);
 
+  let heldForReserve = 0;
+
   for (const provider of [...healthy, ...coolingDown]) {
     if (Date.now() > CHAIN_DEADLINE) {
       errors.push("chain deadline reached");
       break;
+    }
+    const slot = await claimSlot(provider.key, { priority });
+    if (!slot.ok) {
+      heldForReserve += 1;
+      errors.push(`${provider.name}: daily limit reached (last ${slot.reserve ?? 0} kept for withdrawal codes)`);
+      continue;
     }
     try {
       const result = await withTimeout(
@@ -415,6 +427,7 @@ export async function sendEmail({ to, subject, html }) {
       console.log(`✅ [${provider.name}] Email sent to ${to}`);
       return { success: true, provider: provider.name, result };
     } catch (error) {
+      if (slot.counted) releaseSlot(provider.key, slot.day);
       cooldowns.set(provider.key, Date.now() + COOLDOWN_MS);
       errors.push(`${provider.name}: ${error.message}`);
       console.error(
@@ -424,10 +437,16 @@ export async function sendEmail({ to, subject, html }) {
     }
   }
 
-  console.error(`🚨 ALL EMAIL PROVIDERS FAILED for ${to} — ${errors.join(" | ")}`);
+  const allHeld = heldForReserve > 0 && heldForReserve === chain.length;
+  console.error(
+    allHeld
+      ? `📭 Daily email limit reached — email to ${to} not sent (remaining sends kept for withdrawal codes)`
+      : `🚨 ALL EMAIL PROVIDERS FAILED for ${to} — ${errors.join(" | ")}`,
+  );
   return {
     success: false,
-    message: "All email providers failed",
+    message: allHeld ? "Daily email limit reached" : "All email providers failed",
+    dailyLimitReached: allHeld,
     errors,
   };
 }

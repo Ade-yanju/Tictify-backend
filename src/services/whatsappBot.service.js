@@ -1364,6 +1364,7 @@ async function handleOrgEmail(session, input, t, phone) {
     sendEmail({
       to: user.email,
       subject: `Your Tictify WhatsApp code: ${otp}`,
+      priority: true, // linking WhatsApp is how organizers get withdrawal codes there
       html: `
         <div style="font-family:sans-serif;max-width:600px;margin:auto;padding:30px;background:#f9fafb;border-radius:16px;">
           <h2 style="color:#1a1a1a;margin-top:0;">Link WhatsApp to your Tictify account</h2>
@@ -2308,6 +2309,7 @@ async function handleAffEmail(session, input, t, phone) {
     sendEmail({
       to: user.email,
       subject: `Your Tictify WhatsApp code: ${otp}`,
+      priority: true, // linking WhatsApp is how organizers get withdrawal codes there
       html: `
         <div style="font-family:sans-serif;max-width:600px;margin:auto;padding:30px;background:#f9fafb;border-radius:16px;">
           <h2 style="color:#1a1a1a;margin-top:0;">Link WhatsApp to your affiliate account</h2>
