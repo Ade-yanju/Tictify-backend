@@ -33,6 +33,11 @@ const billboardBookingSchema = new mongoose.Schema(
       email: { type: String, required: true, trim: true, lowercase: true, maxlength: 120 },
       phone: { type: String, required: true, trim: true, maxlength: 20 },
       company: { type: String, required: true, trim: true, maxlength: 80 },
+      // Company details for outside brands, printed on the receipt
+      website: { type: String, trim: true, maxlength: 300, default: "" },
+      industry: { type: String, trim: true, maxlength: 60, default: "" },
+      rcNumber: { type: String, trim: true, maxlength: 20, default: "" }, // CAC registration (RC/BN/IT), optional
+      address: { type: String, trim: true, maxlength: 200, default: "" }, // billing address, optional
     },
     eventDetails: {
       name: { type: String, trim: true, maxlength: 120, default: "" },

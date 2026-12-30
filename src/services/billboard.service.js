@@ -76,6 +76,22 @@ export const BILLBOARD_PLANS = {
   },
 };
 
+/* What the advertiser's business does; required for businesses & brands */
+export const INDUSTRIES = [
+  "Events & entertainment", "Food & drink", "Fashion & beauty", "Retail & e-commerce", "Technology",
+  "Banking & finance", "Telecoms", "Education", "Health & fitness", "Travel & hospitality",
+  "Real estate", "Media & creative", "Automotive", "Non-profit", "Government", "Other",
+];
+
+/* CAC numbers: RC (company), BN (business name), IT (incorporated trustees),
+   LP/LLP; digits only also accepted. Returns "" when empty, null when invalid. */
+export function cacNumber(value) {
+  const raw = String(value || "").toUpperCase().replace(/[\s.\-:]/g, "");
+  if (!raw) return "";
+  const m = raw.match(/^(RC|BN|IT|LLP|LP)?(\d{3,8})$/);
+  return m ? `${m[1] || "RC"}${m[2]}` : null;
+}
+
 export const CTA_LABELS = ["Get tickets", "Learn more", "Shop now", "Book now", "Visit website", "Chat on WhatsApp"];
 
 export function findPlan(audience, key) {
@@ -122,6 +138,18 @@ export function readBookingForm(body = {}, now = new Date()) {
   if (!EMAIL_RE.test(contact.email)) errors.push("Enter a valid email address");
   if (contact.phone.replace(/\D/g, "").length < 7) errors.push("Enter a phone or WhatsApp number");
   if (contact.company.length < 2) errors.push(audience === "organizer" ? "Enter your organizer or brand name" : "Enter your business or brand name");
+
+  // Company details (outside brands): website, industry, CAC number, billing address
+  const websiteRaw = text(body.website, 300);
+  contact.website = websiteRaw ? safeLink(websiteRaw) : "";
+  if (websiteRaw && (!contact.website || contact.website.startsWith("/"))) { errors.push("Enter a valid company website, like mybrand.ng"); contact.website = ""; }
+  contact.industry = INDUSTRIES.includes(body.industry) ? body.industry : "";
+  if (body.industry && !contact.industry) errors.push("Choose an industry from the list");
+  if (audience === "business" && !contact.industry) errors.push("Choose your industry");
+  const rc = cacNumber(body.rcNumber);
+  if (rc === null) errors.push("The CAC number should look like RC 1234567 or BN 1234567");
+  contact.rcNumber = rc || "";
+  contact.address = text(body.address, 200);
 
   const creative = {
     headline: text(body.headline, 60),
@@ -243,6 +271,12 @@ export function advertiserView(b, now = new Date()) {
     amount: b.amount,
     company: b.contact?.company || "",
     contactEmail: b.contact?.email || "",
+    // For the payment receipt (only the advertiser's own link token reaches this)
+    contact: {
+      name: b.contact?.name || "", email: b.contact?.email || "", phone: b.contact?.phone || "", company: b.contact?.company || "",
+      website: b.contact?.website || "", industry: b.contact?.industry || "", rcNumber: b.contact?.rcNumber || "", address: b.contact?.address || "",
+    },
+    payment: { amountKobo: b.payment?.amountKobo || 0, currency: b.payment?.currency || "", channel: b.payment?.channel || "", transactionId: b.payment?.transactionId || "" },
     creative: b.creative,
     preferredStart: b.preferredStart,
     paidAt: b.paidAt,

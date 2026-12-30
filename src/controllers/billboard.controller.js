@@ -5,7 +5,7 @@ import { singleImage, uploadSafeImage } from "../utils/imageUpload.js";
 import { invalidateRevenueCache } from "../services/paystackRevenue.service.js";
 import { advertRevenueReport, lagosDay } from "../services/advertRevenue.service.js";
 import {
-  BILLBOARD_PLANS, CTA_LABELS, readBookingForm, newReference, newAccessToken, hashToken, tokenMatches,
+  BILLBOARD_PLANS, CTA_LABELS, INDUSTRIES, readBookingForm, newReference, newAccessToken, hashToken, tokenMatches,
   bookingLink, markBookingPaid, verifyWithPaystack, requestRefund, scheduleFor, publicCard, advertiserView,
   statusLabel, isLive, emailAdvertiser, safeLink,
 } from "../services/billboard.service.js";
@@ -19,7 +19,7 @@ export const billboardImageUpload = singleImage("image");
 /* GET /api/billboard/plans */
 export const getPlans = (req, res) => {
   res.set("Cache-Control", "public, max-age=300");
-  return res.json({ audiences: BILLBOARD_PLANS, ctaLabels: CTA_LABELS });
+  return res.json({ audiences: BILLBOARD_PLANS, ctaLabels: CTA_LABELS, industries: INDUSTRIES });
 };
 
 /* POST /api/billboard/bookings (multipart: fields + optional image) */

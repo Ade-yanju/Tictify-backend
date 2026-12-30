@@ -56,6 +56,28 @@ test("the booking form is checked and the price comes from the plan, not the for
   assert.ok(!bb.safeLink("//evil.com").startsWith("/"), "never treated as a Tictify page");
 });
 
+test("outside brands give company details; businesses must give an industry", () => {
+  const biz = (over) => goodForm({ audience: "business", plan: "biz-growth", eventName: "", ...over });
+  const ok = bb.readBookingForm(biz({ industry: "Telecoms", website: "mybrand.ng", rcNumber: "rc 123-4567", address: " 12 Allen Avenue,  Ikeja " }), new Date("2026-12-30T10:00:00Z"));
+  assert.deepEqual(ok.errors, []);
+  assert.equal(ok.data.contact.website, "https://mybrand.ng/");
+  assert.equal(ok.data.contact.industry, "Telecoms");
+  assert.equal(ok.data.contact.rcNumber, "RC1234567");
+  assert.equal(ok.data.contact.address, "12 Allen Avenue, Ikeja");
+
+  assert.ok(bb.readBookingForm(biz({})).errors.includes("Choose your industry"));
+  assert.ok(bb.readBookingForm(biz({ industry: "Crypto casino" })).errors.includes("Choose an industry from the list"));
+  assert.ok(bb.readBookingForm(biz({ industry: "Telecoms", rcNumber: "ABC" })).errors.some((e) => /CAC number/.test(e)));
+  assert.ok(bb.readBookingForm(biz({ industry: "Telecoms", website: "javascript:alert(1)" })).errors.some((e) => /company website/.test(e)));
+  assert.ok(bb.readBookingForm(biz({ industry: "Telecoms", website: "/events" })).errors.some((e) => /company website/.test(e)));
+  // Organizers don't have to fill the company details
+  assert.deepEqual(bb.readBookingForm(goodForm(), new Date("2026-12-30T10:00:00Z")).errors, []);
+  assert.equal(bb.cacNumber("BN 765432"), "BN765432");
+  assert.equal(bb.cacNumber("1234567"), "RC1234567");
+  assert.equal(bb.cacNumber(""), "");
+  assert.equal(bb.cacNumber("RC12"), null);
+});
+
 test("a run gets its full days from when it starts, never in the past", () => {
   const now = new Date("2026-12-30T12:00:00Z");
   const booking = { plan: { days: 7 }, preferredStart: new Date("2027-01-02T09:00:00Z") };
