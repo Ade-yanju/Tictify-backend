@@ -5,6 +5,27 @@ import Wallet from "../models/Wallet.js";
 import Withdrawal from "../models/Withdrawal.js";
 import User from "../models/User.js";
 import { computeAvailability } from "../utils/availability.js";
+import BillboardBooking from "../models/BillboardBooking.js";
+import { advertRevenueReport, dayOf, lagosDay } from "../services/advertRevenue.service.js";
+
+/* Advert (billboard) money for the dashboard, from the same report as the
+   Advert revenue page, so the two always agree. */
+async function advertSummary(now = new Date()) {
+  const bookings = await BillboardBooking.find({ "payment.amountKobo": { $gt: 0 } })
+    .select("reference status audience plan payment paidAt refund impressions clicks createdAt updatedAt")
+    .lean();
+  const all = advertRevenueReport(bookings);
+  const monthStart = lagosDay(`${dayOf(now).slice(0, 8)}01`);
+  const month = advertRevenueReport(bookings, { from: monthStart });
+  return {
+    received: all.totals.received,
+    refunded: all.totals.refunded + all.totals.refundInProgress,
+    kept: all.totals.kept,
+    bookings: all.totals.bookings,
+    awaitingReview: all.buckets.awaitingReview.count,
+    thisMonth: { kept: month.totals.kept, bookings: month.totals.bookings },
+  };
+}
 
 /* Show an admin who's buying without exposing a full guest address:
    first char + *** + domain, e.g. "john@gmail.com" → "j***@gmail.com". */
@@ -17,7 +38,7 @@ function maskEmail(email) {
 export const adminDashboard = async (req, res) => {
   try {
     const [sales, liveEvents, endedEvents, scheduledEvents, organizers,
-           pendingWd, wallets, salesByEventRows, recentPayments] = await Promise.all([
+           pendingWd, wallets, salesByEventRows, recentPayments, adverts] = await Promise.all([
       /* Money truth lives on successful Payments — includes quantity
          and the REAL platformFee charged at checkout */
       Payment.aggregate([
@@ -110,6 +131,9 @@ export const adminDashboard = async (req, res) => {
         .limit(8)
         .populate("event", "title")
         .lean(),
+
+      /* Billboard advert money; never lets the dashboard fail */
+      advertSummary().catch((err) => { console.error("DASHBOARD ADVERT SUMMARY ERROR:", err.message); return null; }),
     ]);
 
     const s = sales[0] || {};
@@ -178,6 +202,7 @@ export const adminDashboard = async (req, res) => {
       topOrganizers: wallets,
       salesByEvent, // per-event breakdown (qty-aware, SUCCESS Payments)
       recentSales, // last 8 SUCCESS payments, newest first, email masked
+      advertRevenue: adverts, // billboard bookings: received, refunded, kept (null if it couldn't load)
     });
   } catch (err) {
     console.error("ADMIN DASHBOARD ERROR:", err);
