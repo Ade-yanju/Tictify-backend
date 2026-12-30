@@ -20,6 +20,7 @@ import {
   adminReject as adminRejectBillboard,
   adminUpdate as adminUpdateBillboard,
   adminRecheckPayment as adminRecheckBillboard,
+  adminRevenue as adminAdvertRevenue,
 } from "../controllers/billboard.controller.js";
 import {
   getAdminOrganizers,
@@ -67,6 +68,7 @@ router.delete("/ads/:id", authenticate, adminOnly, adminDeleteAd);
 
 /* Paid top-of-page billboard bookings */
 router.get("/billboard", authenticate, adminOnly, adminListBillboard);
+router.get("/billboard/revenue", authenticate, adminOnly, adminAdvertRevenue);
 router.post("/billboard/:id/approve", authenticate, adminOnly, adminApproveBillboard);
 router.post("/billboard/:id/reject", authenticate, adminOnly, adminRejectBillboard);
 router.post("/billboard/:id/recheck", authenticate, adminOnly, adminRecheckBillboard);

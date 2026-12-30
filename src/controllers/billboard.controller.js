@@ -3,6 +3,7 @@ import BillboardBooking from "../models/BillboardBooking.js";
 import { cloudinaryConfigured } from "../config/cloudinary.js";
 import { singleImage, uploadSafeImage } from "../utils/imageUpload.js";
 import { invalidateRevenueCache } from "../services/paystackRevenue.service.js";
+import { advertRevenueReport, lagosDay } from "../services/advertRevenue.service.js";
 import {
   BILLBOARD_PLANS, CTA_LABELS, readBookingForm, newReference, newAccessToken, hashToken, tokenMatches,
   bookingLink, markBookingPaid, verifyWithPaystack, requestRefund, scheduleFor, publicCard, advertiserView,
@@ -201,6 +202,33 @@ export const adminList = async (req, res) => {
   } catch (err) {
     console.error("ADMIN BILLBOARD LIST ERROR:", err);
     return res.status(500).json({ message: "Unable to load billboard bookings" });
+  }
+};
+
+/* GET /api/admin/billboard/revenue?from=YYYY-MM-DD&to=YYYY-MM-DD
+   Advert money received, from what Paystack confirmed on each booking.
+   Dates are Lagos days; "to" is included. Both are optional. */
+export const adminRevenue = async (req, res) => {
+  try {
+    const from = req.query.from ? lagosDay(req.query.from) : null;
+    const to = req.query.to ? lagosDay(req.query.to, true) : null;
+    if ((req.query.from && !from) || (req.query.to && !to)) return res.status(400).json({ message: "Dates must look like 2026-12-31" });
+    if (from && to && from >= to) return res.status(400).json({ message: "The start date must be before the end date" });
+
+    const [bookings, unpaid] = await Promise.all([
+      BillboardBooking.find({ "payment.amountKobo": { $gt: 0 } })
+        .select("reference status audience plan amount contact.company payment paidAt refund impressions clicks createdAt updatedAt")
+        .lean(),
+      BillboardBooking.aggregate([
+        { $match: { status: "PENDING_PAYMENT", ...(from || to ? { createdAt: { ...(from ? { $gte: from } : {}), ...(to ? { $lt: to } : {}) } } : {}) } },
+        { $group: { _id: null, count: { $sum: 1 }, value: { $sum: "$amount" } } },
+      ]),
+    ]);
+    res.set("Cache-Control", "no-store");
+    return res.json(advertRevenueReport(bookings, { from, to, unpaid: { count: unpaid[0]?.count || 0, value: unpaid[0]?.value || 0 } }));
+  } catch (err) {
+    console.error("ADMIN ADVERT REVENUE ERROR:", err);
+    return res.status(500).json({ message: "Unable to load advert revenue" });
   }
 };
 
