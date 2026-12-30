@@ -1,7 +1,7 @@
 import mongoose from "mongoose";
-import multer from "multer";
 import BillboardBooking from "../models/BillboardBooking.js";
-import cloudinary, { cloudinaryConfigured } from "../config/cloudinary.js";
+import { cloudinaryConfigured } from "../config/cloudinary.js";
+import { singleImage, uploadSafeImage } from "../utils/imageUpload.js";
 import { invalidateRevenueCache } from "../services/paystackRevenue.service.js";
 import {
   BILLBOARD_PLANS, CTA_LABELS, readBookingForm, newReference, newAccessToken, hashToken, tokenMatches,
@@ -12,29 +12,8 @@ import {
 const FRONTEND = () => process.env.FRONTEND_URL || "https://www.tictify.ng";
 const BACKEND = () => process.env.BACKEND_URL || "https://tictify-backend.onrender.com";
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 },
-  fileFilter: (req, file, cb) =>
-    /^image\/(png|jpe?g|webp|gif)$/.test(file.mimetype || "") ? cb(null, true) : cb(new Error("The image must be a PNG, JPG, WebP or GIF")),
-});
-
-export const billboardImageUpload = (req, res, next) =>
-  upload.single("image")(req, res, (err) => {
-    if (!err) return next();
-    const message = err.code === "LIMIT_FILE_SIZE" ? "The image must be 5MB or smaller" : err.message || "Invalid image";
-    return res.status(400).json({ message });
-  });
-
-async function uploadImage(file) {
-  return new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream(
-      { folder: "tictify/billboard", resource_type: "image" },
-      (err, out) => (err ? reject(err) : resolve(out.secure_url)),
-    );
-    stream.end(file.buffer);
-  });
-}
+/* Optional image; real JPEG/PNG/WebP/GIF only (see utils/imageUpload.js) */
+export const billboardImageUpload = singleImage("image");
 
 /* GET /api/billboard/plans */
 export const getPlans = (req, res) => {
@@ -52,7 +31,7 @@ export const createBooking = async (req, res) => {
     if (req.file) {
       if (!cloudinaryConfigured) return res.status(503).json({ message: "Image uploads are not available right now. Remove the image or try later." });
       try {
-        data.creative.imageUrl = await uploadImage(req.file);
+        data.creative.imageUrl = await uploadSafeImage(req.file.buffer, "tictify/billboard");
       } catch (err) {
         console.error("BILLBOARD IMAGE UPLOAD ERROR:", err.message);
         return res.status(502).json({ message: "We couldn't upload your image. Please try again." });

@@ -1,21 +1,10 @@
 import mongoose from "mongoose";
-import multer from "multer";
 import Ad from "../models/Ad.js";
-import cloudinary, { cloudinaryConfigured } from "../config/cloudinary.js";
+import { cloudinaryConfigured } from "../config/cloudinary.js";
+import { singleImage, uploadSafeImage, safeImageUrl } from "../utils/imageUpload.js";
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 },
-  fileFilter: (req, file, cb) =>
-    file.mimetype?.startsWith("image/")
-      ? cb(null, true)
-      : cb(new Error("Only image files are allowed")),
-});
-
-export const adUploadMiddleware = (req, res, next) =>
-  upload.single("image")(req, res, (err) =>
-    err ? res.status(400).json({ message: err.message || "Invalid image" }) : next(),
-  );
+/* Real JPEG/PNG/WebP/GIF only (see utils/imageUpload.js) */
+export const adUploadMiddleware = singleImage("image", { required: true });
 
 function safeUrl(value) {
   const text = String(value || "").trim();
@@ -46,8 +35,8 @@ function readAdBody(body = {}, partial = false) {
   }
   if (!partial || has("description")) out.description = String(body.description || "").trim();
   if (!partial || has("imageUrl")) {
-    out.imageUrl = safeUrl(body.imageUrl);
-    if (!out.imageUrl) errors.push("A valid image is required");
+    out.imageUrl = safeImageUrl(body.imageUrl, { allowPath: true });
+    if (!out.imageUrl) errors.push("A valid image is required (an https link or an uploaded image)");
   }
   if (!partial || has("destinationUrl")) {
     out.destinationUrl = safeUrl(body.destinationUrl);
@@ -125,16 +114,10 @@ export const adminDeleteAd = async (req, res) => {
 export const adminUploadAdImage = async (req, res) => {
   try {
     if (!cloudinaryConfigured) return res.status(503).json({ message: "Image uploads are not configured (Cloudinary credentials missing)" });
-    if (!req.file) return res.status(400).json({ message: "No image provided" });
-    const result = await new Promise((resolve, reject) => {
-      const stream = cloudinary.uploader.upload_stream(
-        { folder: "tictify/ads", resource_type: "image" },
-        (err, out) => (err ? reject(err) : resolve(out)),
-      );
-      stream.end(req.file.buffer);
-    });
-    return res.json({ url: result.secure_url });
+    const url = await uploadSafeImage(req.file.buffer, "tictify/ads");
+    return res.json({ url });
   } catch (error) {
+    if (error?.httpStatus === 400) return res.status(400).json({ message: error.message });
     console.error("AD IMAGE UPLOAD ERROR:", error.message);
     return res.status(500).json({ message: "Upload failed" });
   }

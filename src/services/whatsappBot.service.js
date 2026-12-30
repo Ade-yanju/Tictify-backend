@@ -16,7 +16,8 @@ import {
   downloadWhatsAppMedia,
 } from "./whatsapp.service.js";
 import { decodeQrFromImage } from "./qrDecode.service.js";
-import cloudinary, { cloudinaryConfigured } from "../config/cloudinary.js";
+import { cloudinaryConfigured } from "../config/cloudinary.js";
+import { uploadSafeImage } from "../utils/imageUpload.js";
 import {
   effectivePrice,
   createPaymentSession,
@@ -2670,14 +2671,8 @@ function confirmEventPrompt(d) {
 
 async function uploadBannerBuffer(buffer) {
   if (!cloudinaryConfigured) return null;
-  const result = await new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream(
-      { folder: "tictify/banners", resource_type: "image" },
-      (err, out) => (err ? reject(err) : resolve(out)),
-    );
-    stream.end(buffer);
-  });
-  return result.secure_url;
+  // Same checks and re-encoding as website uploads
+  return uploadSafeImage(buffer, "tictify/banners");
 }
 
 async function handleEvBanner(session, input, t, phone) {
@@ -2701,6 +2696,9 @@ async function handleEvBannerImage(session, imageId, t, phone) {
   try {
     url = await uploadBannerBuffer(buffer);
   } catch (err) {
+    if (err?.httpStatus === 400) {
+      return t.send(phone, `${err.message}. Please send a JPG or PNG photo, or type *skip*.`);
+    }
     console.error("WA BANNER UPLOAD ERROR:", err.message);
   }
   if (!url) {

@@ -219,6 +219,7 @@ export async function sendList(to, body, buttonText, rows = []) {
    json.url → GET that url WITH the same Bearer header.
    Never throws: returns a Buffer or null.
 ===================================================== */
+const MEDIA_MAX_BYTES = 5 * 1024 * 1024;
 export async function downloadWhatsAppMedia(mediaId) {
   const { accessToken, ok } = readConfig();
   if (!ok || !mediaId) return null;
@@ -250,6 +251,15 @@ export async function downloadWhatsAppMedia(mediaId) {
       );
       return null;
     }
+    // Only pictures, and not huge ones (WhatsApp also carries videos and documents)
+    if (meta.mime_type && !/^image\/(jpeg|png|webp|gif)$/i.test(meta.mime_type)) {
+      console.error("❌ WHATSAPP MEDIA REFUSED: not an image:", meta.mime_type);
+      return null;
+    }
+    if (Number(meta.file_size) > MEDIA_MAX_BYTES) {
+      console.error("❌ WHATSAPP MEDIA REFUSED: too large:", meta.file_size);
+      return null;
+    }
 
     const fileRes = await withTimeout(
       fetch(meta.url, {
@@ -260,7 +270,8 @@ export async function downloadWhatsAppMedia(mediaId) {
       console.error("❌ WHATSAPP MEDIA DOWNLOAD FAILED:", fileRes.status);
       return null;
     }
-    return Buffer.from(await fileRes.arrayBuffer());
+    const buffer = Buffer.from(await fileRes.arrayBuffer());
+    return buffer.length > MEDIA_MAX_BYTES ? null : buffer;
   } catch (err) {
     console.error("❌ WHATSAPP MEDIA ERROR:", err.message);
     return null;

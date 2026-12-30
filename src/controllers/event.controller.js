@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { safeImageUrl } from "../utils/imageUpload.js";
 import Event from "../models/Event.js";
 import Payment from "../models/Payment.js";
 import { computeAvailability } from "../utils/availability.js";
@@ -108,6 +109,10 @@ export const createEvent = async (req, res) => {
     if (!banner) {
       return res.status(400).json({ message: "Event banner is required" });
     }
+    const safeBanner = safeImageUrl(banner, { allowPath: true });
+    if (!safeBanner) {
+      return res.status(400).json({ message: "The banner must be an uploaded image (an https link)" });
+    }
 
     if (!date || !endDate || isNaN(new Date(date)) || isNaN(new Date(endDate))) {
       return res
@@ -186,7 +191,7 @@ export const createEvent = async (req, res) => {
       })),
       reservedTickets: 0,
       status,
-      banner,
+      banner: safeBanner,
       category: categoryAliases[req.body.category] || req.body.category || "Other",
       city: String(req.body.city || "").trim(),
       bannerFit: req.body.bannerFit === "contain" ? "contain" : "cover",
@@ -604,6 +609,11 @@ export const updateEvent = async (req, res) => {
 
     const b = req.body || {};
     const previousTitle = event.title;
+    if (b.banner != null && String(b.banner).trim()) {
+      const safeBanner = safeImageUrl(b.banner, { allowPath: true });
+      if (!safeBanner) return res.status(400).json({ message: "The banner must be an uploaded image (an https link)" });
+      b.banner = safeBanner;
+    }
     for (const f of ["title", "description", "location", "city", "banner"]) {
       if (b[f] != null && String(b[f]).trim()) event[f] = String(b[f]).trim();
     }
