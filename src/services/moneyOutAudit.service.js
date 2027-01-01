@@ -57,6 +57,7 @@ const SUCCESS_SETTLEMENT = ["success", "successful", "settled", "paid"];
 export function buildMoneyOutAudit({
   transfers = [], settlements = [], ledger = [], withdrawals = [],
   ownerName = "Nelson", settlementAccount = "Moniepoint",
+  settlementDestinations = null, // from classifySettlements
 } = {}) {
   const byReference = buildWithdrawalReferenceMap(withdrawals);
   const accounts = new Map();
@@ -108,9 +109,18 @@ export function buildMoneyOutAudit({
   // Settlements: Paystack paying out to the business settlement account
   let settledKobo = 0;
   let settledCount = 0;
+  let intoBalanceKobo = 0;
+  let intoBalanceCount = 0;
   for (const st of settlements) {
     if (!isNgn(st) || st.subaccountCode) continue;
     if (!SUCCESS_SETTLEMENT.includes(String(st.status || "").toLowerCase())) continue;
+    // Settled into the Paystack balance: it stayed in Paystack, and any of it
+    // that left later did so by a transfer, counted below.
+    if (settlementDestinations?.get(String(st.id))?.destination === "balance") {
+      intoBalanceKobo += Number(st.paidKobo) || 0;
+      intoBalanceCount += 1;
+      continue;
+    }
     settledKobo += Number(st.paidKobo) || 0;
     settledCount += 1;
   }
@@ -185,6 +195,7 @@ export function buildMoneyOutAudit({
     ownerName,
     shownAsOwner: {
       settlements: naira(settledKobo), settlementCount: settledCount, settlementAccount,
+      settlementsIntoBalance: naira(intoBalanceKobo), settlementsIntoBalanceCount: intoBalanceCount,
       transfers: naira(ownerTransferKobo),
       total: naira(settledKobo + ownerTransferKobo),
     },

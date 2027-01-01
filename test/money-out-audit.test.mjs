@@ -52,7 +52,7 @@ test("account names are compared by shared words", () => {
 test("finds money that left without being counted as the owner's", () => {
   const a = buildMoneyOutAudit({ transfers, settlements, ledger, withdrawals, ownerName: "Nelson" });
   // What the page already shows as Nelson's: settlement 400k + hand transfer 300k
-  assert.deepEqual(a.shownAsOwner, { settlements: 400000, settlementCount: 1, settlementAccount: "Moniepoint", transfers: 300000, total: 700000 });
+  assert.deepEqual(a.shownAsOwner, { settlements: 400000, settlementCount: 1, settlementAccount: "Moniepoint", settlementsIntoBalance: 0, settlementsIntoBalanceCount: 0, transfers: 300000, total: 700000 });
   // Not shown: 200k payout sent to the wrong account, 250k ledger-only transfer, 10k overcharge
   assert.equal(a.notShownAsOwner.sentToWrongAccount, 200000);
   assert.equal(a.notShownAsOwner.missingFromTransferList, 250000);

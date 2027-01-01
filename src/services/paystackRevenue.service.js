@@ -33,6 +33,7 @@ import { hasPaystackPayout, isPaidOut } from "../utils/withdrawalStatus.js";
 import { getWithdrawalVerdicts } from "./organizerMoney.service.js";
 import { buildWithdrawalReferenceMap, matchWithdrawal } from "../utils/paystackMatch.js";
 import { buildMoneyOutAudit } from "./moneyOutAudit.service.js";
+import { buildSettlementTimeline, classifySettlements } from "./settlementTimeline.service.js";
 
 export const SETTLEMENT_OWNER = process.env.PAYSTACK_SETTLEMENT_OWNER || "Nelson";
 export const SETTLEMENT_ACCOUNT = process.env.PAYSTACK_SETTLEMENT_ACCOUNT || "Moniepoint";
@@ -83,6 +84,10 @@ export function buildRevenueBreakdown({
   // Map(withdrawalId → { counted }) from organizerMoney.service — evidence
   // based. Without it, the stored status alone decides (tests, fallbacks).
   withdrawalVerdicts = null,
+  // Map(settlementId → { destination, evidence }) from classifySettlements.
+  // A settlement credited to the Paystack balance stayed in Paystack: it is
+  // not money paid to the owner's settlement account.
+  settlementDestinations = null,
 }) {
   const c = {
     grossKobo: 0, count: 0, paystackFeeKobo: 0,
@@ -258,17 +263,24 @@ export function buildRevenueBreakdown({
   manualItems.sort((a, b) => new Date(b.paidAt) - new Date(a.paidAt));
 
   // ── Settlements to the business settlement account ──
-  const s = { settledKobo: 0, settledCount: 0, pendingKobo: 0, pendingCount: 0, failedKobo: 0, failedCount: 0, feesKobo: 0, subaccountKobo: 0, subaccountCount: 0 };
+  const s = { settledKobo: 0, settledCount: 0, pendingKobo: 0, pendingCount: 0, failedKobo: 0, failedCount: 0, feesKobo: 0, subaccountKobo: 0, subaccountCount: 0, balanceKobo: 0, balanceCount: 0 };
   for (const st of settlements) {
     if (!isNgn(st)) continue;
     if (st.subaccountCode) { s.subaccountKobo += st.paidKobo || 0; s.subaccountCount += 1; continue; }
     const status = String(st.status || "").toLowerCase();
+    const where = settlementDestinations?.get(String(st.id));
+    const intoBalance = where?.destination === "balance";
     ev.autoSettled.push({
       date: st.settlementDate || st.createdAt || null, settlementId: st.id ?? "", status,
       amount: st.paidKobo || 0, processed: st.processedKobo || 0, fee: st.feesKobo || 0, deductions: st.deductionsKobo || 0,
-      counted: ["success", "successful", "settled", "paid"].includes(status),
+      destination: where ? (intoBalance ? "Paystack balance (stayed in Paystack)" : settlementAccount) : "",
+      evidence: where?.evidence || "",
+      counted: ["success", "successful", "settled", "paid"].includes(status) && !intoBalance,
     });
-    if (status === "success" || status === "successful" || status === "settled" || status === "paid") {
+    if (intoBalance) {
+      s.balanceKobo += st.paidKobo || 0;
+      s.balanceCount += 1;
+    } else if (status === "success" || status === "successful" || status === "settled" || status === "paid") {
       s.settledKobo += st.paidKobo || 0;
       s.settledCount += 1;
       s.feesKobo += st.feesKobo || 0;
@@ -368,6 +380,9 @@ export function buildRevenueBreakdown({
         count: s.settledCount,
         pending: naira(s.pendingKobo),
         pendingCount: s.pendingCount,
+        // Settled into the Paystack balance instead: not counted as the owner's.
+        intoBalance: naira(s.balanceKobo),
+        intoBalanceCount: s.balanceCount,
       },
       fromBalance: {
         // Type 2: settled into the Paystack balance, then sent out by a transfer.
@@ -444,6 +459,8 @@ export function buildRevenueBreakdown({
       fees: naira(s.feesKobo),
       toSubaccounts: naira(s.subaccountKobo),
       toSubaccountsCount: s.subaccountCount,
+      intoBalance: naira(s.balanceKobo),
+      intoBalanceCount: s.balanceCount,
     },
   };
 }
@@ -539,8 +556,9 @@ async function loadRevenue({ from, to }) {
   const organizerIds = [...new Set(withdrawals.map((w) => String(w.organizer?._id || w.organizer || "")).filter(Boolean))];
   const withdrawalVerdicts = await getWithdrawalVerdicts(organizerIds);
 
+  const settlementDestinations = classifySettlements(settlementResult.entries, ledgerResult.entries);
   const { evidence, ...breakdown } = buildRevenueBreakdown({
-    transactions: txResult.entries, paymentsByRef, plansById, signupsByRef, advertsByRef, withdrawals, withdrawalVerdicts,
+    transactions: txResult.entries, paymentsByRef, plansById, signupsByRef, advertsByRef, withdrawals, withdrawalVerdicts, settlementDestinations,
     settlements: settlementResult.entries, transfers: transferResult.entries, availableBalance, from, to,
   });
 
@@ -558,12 +576,21 @@ async function loadRevenue({ from, to }) {
   // counted as the owner's (wrong-account payouts, ledger-only debits).
   const moneyOut = buildMoneyOutAudit({
     transfers: transferResult.entries, settlements: settlementResult.entries, ledger: ledgerResult.entries, withdrawals,
-    ownerName: UNLINKED_OWNER, settlementAccount: SETTLEMENT_ACCOUNT,
+    ownerName: UNLINKED_OWNER, settlementAccount: SETTLEMENT_ACCOUNT, settlementDestinations,
+  });
+
+  // When Paystack settled straight to the settlement account, when that
+  // stopped and money stayed in the balance, and what left in each period.
+  const settlementTimeline = buildSettlementTimeline({
+    transactions: txResult.entries, settlements: settlementResult.entries, transfers: transferResult.entries,
+    ledger: ledgerResult.entries, withdrawals, destinations: settlementDestinations,
+    from: effectiveHistoryFrom(from), settlementAccount: SETTLEMENT_ACCOUNT, ownerName: UNLINKED_OWNER,
   });
 
   const data = {
     ...breakdown,
     moneyOut,
+    settlementTimeline,
     ledger: { ...ledger, liveBalance: availableBalance == null ? null : Number(availableBalance) },
     historyFrom: effectiveHistoryFrom(from),
     defaultHistoryFrom: PAYSTACK_HISTORY_FROM,
