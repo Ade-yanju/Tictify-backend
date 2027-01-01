@@ -32,6 +32,7 @@ import {
 import { hasPaystackPayout, isPaidOut } from "../utils/withdrawalStatus.js";
 import { getWithdrawalVerdicts } from "./organizerMoney.service.js";
 import { buildWithdrawalReferenceMap, matchWithdrawal } from "../utils/paystackMatch.js";
+import { buildMoneyOutAudit } from "./moneyOutAudit.service.js";
 
 export const SETTLEMENT_OWNER = process.env.PAYSTACK_SETTLEMENT_OWNER || "Nelson";
 export const SETTLEMENT_ACCOUNT = process.env.PAYSTACK_SETTLEMENT_ACCOUNT || "Moniepoint";
@@ -553,8 +554,16 @@ async function loadRevenue({ from, to }) {
   // Net movement over the period: the amounts of the ledger rows add up to this.
   evidence.ledger = { count: ledgerRows.length, totals: { amount: (netKobo || 0) / 100 }, rows: ledgerRows };
 
+  // Where every naira that left went, and money that left without being
+  // counted as the owner's (wrong-account payouts, ledger-only debits).
+  const moneyOut = buildMoneyOutAudit({
+    transfers: transferResult.entries, settlements: settlementResult.entries, ledger: ledgerResult.entries, withdrawals,
+    ownerName: UNLINKED_OWNER, settlementAccount: SETTLEMENT_ACCOUNT,
+  });
+
   const data = {
     ...breakdown,
+    moneyOut,
     ledger: { ...ledger, liveBalance: availableBalance == null ? null : Number(availableBalance) },
     historyFrom: effectiveHistoryFrom(from),
     defaultHistoryFrom: PAYSTACK_HISTORY_FROM,
