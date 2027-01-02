@@ -25,7 +25,7 @@ const withdrawalSchema = new mongoose.Schema(
 
     status: {
       type: String,
-      enum: ["AWAITING_OTP", "PENDING", "PROCESSING", "SUCCESS", "FAILED", "REJECTED", "EXPIRED", "APPROVED", "PAID"],
+      enum: ["AWAITING_OTP", "PENDING", "PROCESSING", "SUCCESS", "FAILED", "REJECTED", "EXPIRED", "APPROVED", "PAID", "CANCELLED"],
       default: "PENDING",
     },
 
@@ -57,6 +57,8 @@ const withdrawalSchema = new mongoose.Schema(
       ref: "User", // admin
     },
     approvedAt: Date,
+    cancelledAt: Date, // cancelled by the organizer before any payout started
+    cancelRefunded: { type: Boolean, default: false }, // held funds went back to the wallet
     paidAt: Date,
     failedAt: Date,
     paystackReference: String,

@@ -2,6 +2,7 @@ import Withdrawal from "../models/Withdrawal.js";
 import Wallet from "../models/Wallet.js";
 import WalletTransaction from "../models/WalletTransaction.js";
 import crypto from "crypto";
+import mongoose from "mongoose";
 import {
   payoutToBank,
   paystackConfigured,
@@ -21,7 +22,12 @@ import {
 } from "../services/withdrawalCode.service.js";
 import User from "../models/User.js";
 import { createNotification } from "../services/notification.service.js";
-import { IN_FLIGHT_WITHDRAWAL_FILTER, withdrawalDisplayStatus } from "../utils/withdrawalStatus.js";
+import {
+  CANCELLABLE_PENDING_FILTER,
+  IN_FLIGHT_WITHDRAWAL_FILTER,
+  canOrganizerCancel,
+  withdrawalDisplayStatus,
+} from "../utils/withdrawalStatus.js";
 
 const MIN_WITHDRAWAL = 500; // ₦
 const MAX_WITHDRAWAL = 5_000_000; // ₦ sanity ceiling per request
@@ -61,6 +67,10 @@ function organizerStatusMessage(withdrawal) {
       return "This withdrawal was declined and the funds have been returned to your wallet.";
     case "EXPIRED":
       return "This withdrawal request expired. You can start a new request.";
+    case "CANCELLED":
+      return withdrawal.cancelRefunded
+        ? "You cancelled this withdrawal. The funds are back in your wallet."
+        : "You cancelled this withdrawal. No money left your wallet.";
     case "AWAITING_OTP":
       return "Confirm the code sent to your email to continue this withdrawal.";
     case "PENDING":
@@ -92,6 +102,8 @@ function organizerWithdrawalView(withdrawal) {
     createdAt: withdrawal.createdAt,
     approvedAt: withdrawal.approvedAt || null,
     paidAt: withdrawal.paidAt || null,
+    cancelledAt: withdrawal.cancelledAt || null,
+    canCancel: canOrganizerCancel(withdrawal),
     message: organizerStatusMessage(withdrawal),
   };
 }
@@ -416,6 +428,15 @@ export const confirmWithdrawal = async (req, res) => {
         });
       }
 
+      const claim = await Withdrawal.updateOne(
+        { _id: withdrawal._id, ...CANCELLABLE_PENDING_FILTER },
+        { $set: { lastAttemptAt: new Date() } },
+      );
+      if (!claim.modifiedCount) {
+        // Cancelled by the organizer a moment ago: no payout.
+        return res.status(409).json({ message: "This withdrawal was cancelled. The funds are back in your wallet.", status: "CANCELLED" });
+      }
+
       try {
         const payout = await payoutToBank({
           amount: payAmount,
@@ -484,6 +505,88 @@ export const confirmWithdrawal = async (req, res) => {
   } catch (err) {
     console.error("CONFIRM WITHDRAWAL ERROR:", err);
     return res.status(500).json({ message: "Confirmation failed" });
+  }
+};
+
+/* =====================================================
+   CANCEL — POST /withdrawals/:withdrawalId/cancel
+   The organizer's own cancel, for a request still waiting for its code,
+   or confirmed and queued but never sent to Paystack. Both transitions
+   are atomic claims on the current state, so a cancel can never race the
+   confirm step or the payout queue into paying AND refunding.
+===================================================== */
+export const cancelWithdrawal = async (req, res) => {
+  const userId = req.user.id;
+  const { withdrawalId } = req.params;
+  if (!mongoose.isValidObjectId(withdrawalId)) {
+    return res.status(404).json({ message: "Withdrawal not found" });
+  }
+  let session;
+  try {
+    const now = new Date();
+
+    // 1. Still waiting for the code: nothing was held, just close it.
+    const unconfirmed = await Withdrawal.findOneAndUpdate(
+      { _id: withdrawalId, organizer: userId, status: "AWAITING_OTP" },
+      { $set: { status: "CANCELLED", cancelledAt: now }, $unset: { otpHash: 1, otpExpires: 1 } },
+      { new: true },
+    );
+    if (unconfirmed) {
+      notifyWithdrawal(unconfirmed, "CANCELLED", "Withdrawal cancelled", "You cancelled your withdrawal request. No money left your wallet.");
+      return res.json({
+        message: "Withdrawal cancelled. No money left your wallet.",
+        withdrawal: organizerWithdrawalView(unconfirmed.toObject()),
+      });
+    }
+
+    // 2. Confirmed and queued, never sent to Paystack: return the held funds.
+    session = await mongoose.startSession();
+    let queued = null;
+    await session.withTransaction(async () => {
+      queued = await Withdrawal.findOneAndUpdate(
+        { _id: withdrawalId, organizer: userId, ...CANCELLABLE_PENDING_FILTER },
+        { $set: { status: "CANCELLED", cancelledAt: now, cancelRefunded: true, failureCode: "ORGANIZER_CANCELLED", nextAttemptAt: null } },
+        { new: true, session },
+      );
+      if (!queued) return;
+      await Wallet.findOneAndUpdate(
+        { organizer: queued.organizer },
+        { $inc: { balance: queued.amount } },
+        { upsert: true, new: true, setDefaultsOnInsert: true, session },
+      );
+      await WalletTransaction.create([{
+        organizer: queued.organizer,
+        type: "CREDIT",
+        amount: queued.amount,
+        reference: `WD-CANCEL-REFUND-${queued._id}`,
+        description: "Withdrawal cancelled by you — held funds returned to wallet",
+      }], { session });
+    });
+    await session.endSession();
+    session = null;
+
+    if (queued) {
+      notifyWithdrawal(queued, "CANCELLED", "Withdrawal cancelled", "You cancelled your withdrawal of ₦" + queued.amount.toLocaleString() + ". The funds are back in your wallet.");
+      return res.json({
+        message: `Withdrawal cancelled. ₦${queued.amount.toLocaleString()} is back in your wallet.`,
+        withdrawal: organizerWithdrawalView(queued.toObject()),
+      });
+    }
+
+    // 3. Nothing to cancel: say why.
+    const existing = await Withdrawal.findOne({ _id: withdrawalId, organizer: userId }).lean();
+    if (!existing) return res.status(404).json({ message: "Withdrawal not found" });
+    const status = withdrawalDisplayStatus(existing);
+    const why = ["PENDING", "PROCESSING"].includes(status)
+      ? "This withdrawal has already been sent to the bank for processing, so it can't be cancelled. If it fails, the funds return to your wallet automatically."
+      : status === "CANCELLED"
+        ? "This withdrawal is already cancelled."
+        : "This withdrawal is already finished, so it can't be cancelled.";
+    return res.status(409).json({ message: why, withdrawal: organizerWithdrawalView(existing) });
+  } catch (err) {
+    if (session) await session.endSession().catch(() => {});
+    console.error("CANCEL WITHDRAWAL ERROR:", err);
+    return res.status(500).json({ message: "Could not cancel the withdrawal. Try again." });
   }
 };
 

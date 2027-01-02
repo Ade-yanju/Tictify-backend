@@ -9,6 +9,7 @@ import {
   getAllWithdrawals, // Added this back so you can still view history
   getWithdrawalStatus,
   getWithdrawalBanks,
+  cancelWithdrawal,
 } from "../controllers/withdrawal.controller.js";
 
 const router = express.Router();
@@ -72,6 +73,16 @@ router.post(
   authenticate,
   authorize("organizer", "ambassador", "affiliate"),
   confirmWithdrawal,
+);
+
+/* The organizer's own cancel: while waiting for the code, or queued and
+   not yet sent to Paystack (funds go back to the wallet) */
+router.post(
+  "/:withdrawalId/cancel",
+  withdrawalOtpLimiter,
+  authenticate,
+  authorize("organizer", "ambassador", "affiliate"),
+  cancelWithdrawal,
 );
 
 router.get(

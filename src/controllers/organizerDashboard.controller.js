@@ -197,7 +197,7 @@ export const organizerDashboard = async (req, res) => {
         })),
       ...recentWithdrawals.map((withdrawal) => {
         const status = withdrawalDisplayStatus(withdrawal);
-        const returned = ["FAILED", "REJECTED", "EXPIRED"].includes(status);
+        const returned = ["FAILED", "REJECTED", "EXPIRED", "CANCELLED"].includes(status);
         const bank = withdrawal.bankDetails || {};
         return {
           id: "withdrawal:" + String(withdrawal._id),

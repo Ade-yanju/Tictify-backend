@@ -42,6 +42,26 @@ export function withdrawalDisplayStatus(withdrawal) {
   return status;
 }
 
+/* Can the organizer cancel it themselves?
+   - AWAITING_OTP: no money has moved; cancelling just closes the request.
+   - PENDING that Paystack was never asked to pay (no Paystack reference,
+     no payout attempt yet): the held funds go straight back to the wallet.
+   Once a payout attempt has been made, Paystack may already be sending the
+   money, so only Paystack's answer (or an admin) can resolve it. */
+export function canOrganizerCancel(withdrawal) {
+  if (withdrawal?.status === "AWAITING_OTP") return true;
+  return withdrawal?.status === "PENDING" && !hasPaystackPayout(withdrawal) && !withdrawal?.lastAttemptAt;
+}
+
+/* The same rule for a queued (PENDING) withdrawal, as a MongoDB filter, so
+   the cancel and the payout claim can never both win. */
+export const CANCELLABLE_PENDING_FILTER = {
+  status: "PENDING",
+  lastAttemptAt: null,
+  paystackReference: { $in: [null, ""] },
+  paystackTransferCode: { $in: [null, ""] },
+};
+
 /* MongoDB filter for a withdrawal that is still genuinely in flight — used
    for the "one pending withdrawal at a time" rule. */
 export const IN_FLIGHT_WITHDRAWAL_FILTER = {
