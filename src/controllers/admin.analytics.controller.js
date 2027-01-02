@@ -5,69 +5,141 @@ import Payment from "../models/Payment.js";
 import { getPaystackAccountSnapshot } from "../services/paystack.service.js";
 import { PAID_OUT_WITHDRAWAL_FILTER } from "../utils/withdrawalStatus.js";
 
+/* Analytics are reported in Lagos time (UTC+1, no daylight saving), so a
+   payment at 00:30 on 1 January lands in the new year, as the organizer
+   and admin see it on the calendar. */
+const TIME_ZONE = "Africa/Lagos";
+const LAGOS_OFFSET = "+01:00";
+
+/* Tickets sold, quantity-aware; an installment counts once, on the
+   payment that completes it. Same rule as the finance view. */
+const SOLD_QTY = {
+  $cond: [
+    { $or: [
+      { $ne: ["$paymentType", "INSTALLMENT"] },
+      { $eq: ["$countsAsTicketSale", true] },
+    ] },
+    { $ifNull: ["$quantity", 1] },
+    0,
+  ],
+};
+
+export function lagosYear(date = new Date()) {
+  return Number(
+    new Intl.DateTimeFormat("en-GB", { timeZone: TIME_ZONE, year: "numeric" }).format(date),
+  );
+}
+
+/* ?year=2026 → that calendar year in Lagos time; ?year=all → everything.
+   Anything else falls back to the current year. */
+export function analyticsRange(raw, now = new Date()) {
+  const value = String(raw ?? "").trim().toLowerCase();
+  if (value === "all") return { year: "all", createdAt: null };
+  const year = /^\d{4}$/.test(value) ? Number(value) : lagosYear(now);
+  return {
+    year,
+    createdAt: {
+      $gte: new Date(`${year}-01-01T00:00:00${LAGOS_OFFSET}`),
+      $lt: new Date(`${year + 1}-01-01T00:00:00${LAGOS_OFFSET}`),
+    },
+  };
+}
+
+const byYearMonth = {
+  y: { $year: { date: "$createdAt", timezone: TIME_ZONE } },
+  m: { $month: { date: "$createdAt", timezone: TIME_ZONE } },
+};
+
+/* Month rows keep the old shape (_id = month number) for a single year,
+   and add year/month/key so multi-year ("all") rows stay distinct. */
+function monthRows(rows, allYears) {
+  return rows
+    .map((r) => ({
+      ...r,
+      _id: allYears ? `${r._id.y}-${String(r._id.m).padStart(2, "0")}` : r._id.m,
+      year: r._id.y,
+      month: r._id.m,
+      key: `${r._id.y}-${String(r._id.m).padStart(2, "0")}`,
+    }))
+    .sort((a, b) => a.key.localeCompare(b.key));
+}
+
 export const adminAnalytics = async (req, res) => {
   try {
+    const range = analyticsRange(req.query?.year);
+    const allYears = range.year === "all";
+    const inRange = range.createdAt ? { createdAt: range.createdAt } : {};
     /* Payment is the financial source of truth. Ticket rows can be absent
        for pending or failed checkouts, while successful payments are what
-       the admin KPIs and finance view reconcile against. Keep `total` for
-       the dedicated analytics page and expose a chart-friendly alias too. */
-    const revenueByMonth = await Payment.aggregate([
-      { $match: { status: "SUCCESS" } },
-      {
-        $group: {
-          _id: { $month: "$createdAt" },
-          total: { $sum: { $ifNull: ["$amount", 0] } },
-          totalRevenue: { $sum: { $ifNull: ["$amount", 0] } },
+       the admin KPIs and finance view reconcile against. */
+    const saleMatch = { status: "SUCCESS", ...inRange };
+
+    const [paymentsByMonth, ticketsByMonthRaw, eventsByMonthRaw, yearRows] = await Promise.all([
+      Payment.aggregate([
+        { $match: saleMatch },
+        {
+          $group: {
+            _id: byYearMonth,
+            total: { $sum: { $ifNull: ["$amount", 0] } },
+            platformFees: { $sum: { $ifNull: ["$platformFee", 0] } },
+          },
         },
-      },
-      { $sort: { _id: 1 } },
+      ]),
+      Ticket.aggregate([
+        { $match: inRange },
+        { $group: { _id: byYearMonth, count: { $sum: 1 } } },
+      ]),
+      Event.aggregate([
+        { $match: inRange },
+        { $group: { _id: byYearMonth, count: { $sum: 1 } } },
+      ]),
+      /* Every year with sales, whatever year is selected — the year
+         picker and the year-by-year comparison read this. */
+      Payment.aggregate([
+        { $match: { status: "SUCCESS" } },
+        {
+          $group: {
+            _id: { $year: { date: "$createdAt", timezone: TIME_ZONE } },
+            revenue: { $sum: { $ifNull: ["$amount", 0] } },
+            platformFees: { $sum: { $ifNull: ["$platformFee", 0] } },
+            organizerRevenue: { $sum: { $ifNull: ["$organizerAmount", 0] } },
+            ticketsSold: { $sum: SOLD_QTY },
+            orders: { $sum: 1 },
+          },
+        },
+        { $sort: { _id: -1 } },
+      ]),
     ]);
 
-    const ticketsByMonth = await Ticket.aggregate([
-      {
-        $group: {
-          _id: { $month: "$createdAt" },
-          count: { $sum: 1 },
-        },
-      },
-      { $sort: { _id: 1 } },
-    ]);
+    const months = monthRows(paymentsByMonth, allYears);
+    const revenueByMonth = months.map((r) => ({
+      _id: r._id, year: r.year, month: r.month, key: r.key,
+      total: r.total, totalRevenue: r.total,
+    }));
+    const platformFeesByMonth = months.map((r) => ({
+      _id: r._id, year: r.year, month: r.month, key: r.key,
+      total: r.platformFees, platformFees: r.platformFees,
+    }));
+    const monthlyRevenue = months.map((r) => ({
+      _id: r._id, year: r.year, month: r.month, key: r.key,
+      totalRevenue: r.total, platformFees: r.platformFees,
+    }));
+    const ticketsByMonth = monthRows(ticketsByMonthRaw, allYears);
+    const eventsByMonth = monthRows(eventsByMonthRaw, allYears);
 
-    const eventsByMonth = await Event.aggregate([
-      {
-        $group: {
-          _id: { $month: "$createdAt" },
-          count: { $sum: 1 },
-        },
-      },
-      { $sort: { _id: 1 } },
-    ]);
-
-    /* ================= PLATFORM FEES ================= */
-    const platformFeesByMonth = await Payment.aggregate([
-      { $match: { status: "SUCCESS" } },
-      {
-        $group: {
-          _id: { $month: "$createdAt" },
-          total: { $sum: { $ifNull: ["$platformFee", 0] } },
-          platformFees: { $sum: { $ifNull: ["$platformFee", 0] } },
-        },
-      },
-      { $sort: { _id: 1 } },
-    ]);
-
-    const monthlyRevenue = revenueByMonth.map((row) => {
-      const matchingFees = platformFeesByMonth.find(
-        (fee) => String(fee._id) === String(row._id),
-      );
-
-      return {
-        _id: row._id,
-        totalRevenue: row.totalRevenue ?? row.total ?? 0,
-        platformFees:
-          row.platformFees ?? matchingFees?.platformFees ?? matchingFees?.total ?? 0,
-      };
-    });
+    const thisYear = lagosYear();
+    const years = yearRows.map((r) => ({
+      year: r._id,
+      revenue: r.revenue,
+      platformFees: r.platformFees,
+      organizerRevenue: r.organizerRevenue,
+      ticketsSold: r.ticketsSold,
+      orders: r.orders,
+      inProgress: r._id === thisYear, // the current year isn't complete yet
+    }));
+    if (!years.some((y) => y.year === thisYear)) {
+      years.unshift({ year: thisYear, revenue: 0, platformFees: 0, organizerRevenue: 0, ticketsSold: 0, orders: 0, inProgress: true });
+    }
 
     /* Leaderboards the analytics page reads (e.event.title / e.sold /
        e.revenue and o.organizer.name / o.sold / o.revenue). Built off
@@ -76,7 +148,7 @@ export const adminAnalytics = async (req, res) => {
        keys were never returned, so both tables always rendered empty. */
     const [topEvents, topOrganizers] = await Promise.all([
       Payment.aggregate([
-        { $match: { status: "SUCCESS" } },
+        { $match: saleMatch },
         {
           $group: {
             _id: "$event",
@@ -108,7 +180,7 @@ export const adminAnalytics = async (req, res) => {
         { $unwind: "$event" },
       ]),
       Payment.aggregate([
-        { $match: { status: "SUCCESS" } },
+        { $match: saleMatch },
         {
           $group: {
             _id: { $ifNull: ["$salesOrganizer", "$organizer"] },
@@ -142,6 +214,8 @@ export const adminAnalytics = async (req, res) => {
     ]);
 
     res.json({
+      year: range.year, // selected year, or "all"
+      years, // every year with sales, newest first
       revenueByMonth,
       monthlyRevenue,
       ticketsByMonth,

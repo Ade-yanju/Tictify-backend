@@ -495,6 +495,19 @@ export const getTicketByReference = async (req, res) => {
    ownership, cancelled events, the atomic group admit.
    Returns structured data; never sends a response itself.
 ===================================================== */
+/* True when entry for this event has closed at time `at`.
+   endDate is the authority; an event with no endDate counts as ended
+   only once it has been marked ENDED. */
+export function eventHasEnded(event, at = new Date()) {
+  if (!event) return false;
+  const now = Date.now();
+  const t = at instanceof Date ? at.getTime() : new Date(at).getTime();
+  const when = Number.isFinite(t) && t <= now ? t : now;
+  const end = event.endDate ? new Date(event.endDate).getTime() : NaN;
+  if (Number.isFinite(end)) return when > end;
+  return event.status === "ENDED";
+}
+
 export async function performScan({
   code,
   eventId,
@@ -624,6 +637,21 @@ export async function performScan({
       status: 410,
       reason: "VOIDED",
       message: "This ticket was revoked by the organizer — not valid for entry",
+    };
+  }
+
+  /* ── Ended events admit nobody ──
+     Entry closes at the event's end time. An offline admit that the
+     device recorded before the end still syncs; its timestamp is only
+     trusted when it is a real time that isn't in the future. Exit scans
+     are still allowed so people already inside can be let out. */
+  if (mode !== "EXIT" && eventHasEnded(found.event, scanAt)) {
+    return {
+      admitted: false,
+      status: 410,
+      reason: "EVENT_ENDED",
+      message: "This event has ended — tickets are no longer valid for entry",
+      guestName: found.guestName || undefined,
     };
   }
 
@@ -1027,6 +1055,8 @@ export const getGateManifest = async (req, res) => {
     return res.json({
       eventTitle: event.title,
       cancelled: event.status === "CANCELLED",
+      endDate: event.endDate || null,
+      ended: eventHasEnded(event),
       generatedAt: new Date().toISOString(),
       tickets: tickets.map((t) => ({
         reference: t.paymentRef,
