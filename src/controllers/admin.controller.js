@@ -5,6 +5,7 @@ import Payment from "../models/Payment.js";
 import { computeAvailability } from "../utils/availability.js";
 import { findEventByIdOrSlug } from "../utils/resolveEvent.js";
 import { reconcileEventSold } from "../services/soldReconcile.service.js";
+import { GUEST_DOCUMENT_FIELDS, buildGuestDocument, guestFilter } from "../utils/guestList.js";
 import mongoose from "mongoose";
 import { getOrganizersMoney, getOrganizerMoneyRecords } from "../services/organizerMoney.service.js";
 import { recordManualPayout, reconcileUnconfirmedWithdrawal } from "../services/payoutGuard.service.js";
@@ -198,6 +199,27 @@ export const getAdminEvents = async (req, res) => {
     res.status(500).json({ message: "Failed to load events" });
   }
 };
+/* =====================================================
+   ADMIN: GUEST LIST DOCUMENT FOR ANY EVENT
+   The same document the organizer downloads: every guest's
+   name, email, phone and ticket.
+   GET /api/admin/events/:id/guests/document
+===================================================== */
+export const adminGuestDocument = async (req, res) => {
+  try {
+    const event = await findEventByIdOrSlug(req.params.id);
+    if (!event) return res.status(404).json({ message: "Event not found" });
+    const tickets = await Ticket.find(guestFilter(event._id, req.query)).select(GUEST_DOCUMENT_FIELDS).lean();
+    const organizer = await User.findById(event.organizer).select("name").lean();
+    const filters = { kind: req.query.kind || "", status: req.query.status || "", q: req.query.q || "", answer: req.query.answer || "" };
+    res.setHeader("Cache-Control", "no-store");
+    return res.json(buildGuestDocument({ event, organizerName: organizer?.name || "", tickets, filters }));
+  } catch (err) {
+    console.error("ADMIN GUEST DOCUMENT ERROR:", err);
+    return res.status(500).json({ message: "Could not build the guest list" });
+  }
+};
+
 /* =====================================================
    ADMIN: FORCE A RECOUNT OF ONE EVENT
    Runs the same Payment-derived reconciliation the 15-minute

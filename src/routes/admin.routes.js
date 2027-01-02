@@ -29,6 +29,7 @@ import {
   postAdminReconcileWithdrawal,
   getAdminEvents,
   adminRecountEvent,
+  adminGuestDocument,
 } from "../controllers/admin.controller.js";
 import {
   getAdminAffiliates,
@@ -86,6 +87,7 @@ router.get("/events", authenticate, adminOnly, getAdminEvents);
 router.patch("/events/:id/cancel", authenticate, adminOnly, adminCancelEvent);
 /* Force an immediate Payment-derived recount of one event's tiers */
 router.post("/events/:id/recount", authenticate, adminOnly, adminRecountEvent);
+router.get("/events/:id/guests/document", authenticate, adminOnly, adminGuestDocument);
 
 /* Repair sales that point at a stale event id (event still exists,
    payment.event drifted) — relist + relink to the right live event */

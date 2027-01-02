@@ -10,6 +10,7 @@ import {
   getPromoterStats,
   exportGuestList,
   getGuestList,
+  getGuestDocument,
   emailMyTickets,
   getTicketQrImage,
   getGateManifest,
@@ -75,6 +76,7 @@ router.get("/gate/:eventId", authenticateScanAccess, allowScanAccess, getGateSta
 router.get("/promoters/:eventId", authenticate, authorize("organizer"), getPromoterStats);
 router.get("/export/:eventId", authenticate, authorize("organizer"), exportGuestList);
 router.get("/guests/:eventId", authenticate, authorize("organizer"), getGuestList);
+router.get("/guests/:eventId/document", authenticate, authorize("organizer"), getGuestDocument);
 
 /* Offline gate: cache the manifest, replay queued admits (organizer/admin) */
 router.get(

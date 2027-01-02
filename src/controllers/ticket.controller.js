@@ -7,6 +7,8 @@ import { findEventByIdOrSlug } from "../utils/resolveEvent.js";
 import { sendEmail } from "../services/email.service.js";
 import { gateStaffEventMatches } from "../middlewares/gate.middleware.js";
 import { referenceCandidates } from "../utils/ticketReference.js";
+import { GUEST_DOCUMENT_FIELDS, GUEST_KIND_LABELS, buildGuestDocument, guestFilter } from "../utils/guestList.js";
+import User from "../models/User.js";
 
 /* Public base URL of THIS backend — used for QR image links in emails
    (email clients block base64 data-URI images) */
@@ -113,43 +115,6 @@ export const getPromoterStats = async (req, res) => {
   }
 };
 
-const GUEST_KIND_LABELS = {
-  PAID: "Paid",
-  INVITE: "Invited",
-  COMPLIMENTARY: "Complimentary",
-  PARTNER: "Partner",
-};
-
-/* Shared filter for the guest list screen and its CSV export.
-   ?kind=PAID|INVITED|INVITE|COMPLIMENTARY|PARTNER  ?status=admitted|not_admitted|inside
-   ?q=name/email/phone/reference  ?answer=key:value (e.g. meal:Lunch) */
-function guestFilter(eventId, query = {}) {
-  const filter = { event: eventId };
-  const kind = String(query.kind || "").toUpperCase();
-  if (kind === "PAID") filter.guestKind = { $in: ["PAID", null] };
-  else if (kind === "INVITED") filter.guestKind = { $in: ["INVITE", "COMPLIMENTARY", "PARTNER"] };
-  else if (["INVITE", "COMPLIMENTARY", "PARTNER"].includes(kind)) filter.guestKind = kind;
-
-  const status = String(query.status || "").toLowerCase();
-  if (status === "admitted") filter.admittedCount = { $gt: 0 };
-  else if (status === "not_admitted") filter.admittedCount = { $in: [0, null] };
-  else if (status === "inside") filter.insideCount = { $gt: 0 };
-  if (status !== "revoked") filter.voided = { $ne: true };
-  else filter.voided = true;
-
-  const q = String(query.q || "").trim().slice(0, 80);
-  if (q) {
-    const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-    filter.$or = [{ guestName: rx }, { buyerEmail: rx }, { guestPhone: rx }, { paymentRef: rx }];
-  }
-  const answer = String(query.answer || "");
-  const sep = answer.indexOf(":");
-  if (sep > 0) {
-    filter.registrationAnswers = { $elemMatch: { key: answer.slice(0, sep), value: answer.slice(sep + 1) } };
-  }
-  return filter;
-}
-
 /* =====================================================
    👥 GUEST LIST — paginated JSON + live summary
    GET /api/tickets/guests/:eventId
@@ -216,6 +181,29 @@ export const getGuestList = async (req, res) => {
   } catch (err) {
     console.error("GUEST LIST ERROR:", err);
     return res.status(500).json({ message: "Unable to load guest list" });
+  }
+};
+
+/* =====================================================
+   📄 GUEST LIST DOCUMENT — every guest (name, email, phone,
+   ticket) for the printable guest list (organizer only).
+   Same filters as the guest screen.
+   GET /api/tickets/guests/:eventId/document
+===================================================== */
+export const getGuestDocument = async (req, res) => {
+  try {
+    const event = await findEventByIdOrSlug(req.params.eventId);
+    if (!event || event.organizer.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ message: "Access denied" });
+    }
+    const tickets = await Ticket.find(guestFilter(event._id, req.query)).select(GUEST_DOCUMENT_FIELDS).lean();
+    const organizer = await User.findById(event.organizer).select("name").lean();
+    const filters = { kind: req.query.kind || "", status: req.query.status || "", q: req.query.q || "", answer: req.query.answer || "" };
+    res.setHeader("Cache-Control", "no-store");
+    return res.json(buildGuestDocument({ event, organizerName: organizer?.name || "", tickets, filters }));
+  } catch (err) {
+    console.error("GUEST DOCUMENT ERROR:", err);
+    return res.status(500).json({ message: "Could not build the guest list" });
   }
 };
 
