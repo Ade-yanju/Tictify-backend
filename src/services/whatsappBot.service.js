@@ -1868,6 +1868,7 @@ async function handleOrgEventAction(session, input, t, phone) {
 
     case "2":
       event.status = "ENDED";
+      event.endedManually = true;
       await event.save();
       return showOrganizerEvents(session, t, phone, `🏁 *${event.title}* has been ended.\n\n`);
 

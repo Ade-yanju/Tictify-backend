@@ -205,8 +205,7 @@ export async function processInstallmentPayment(payment, session) {
         tier.sold = Number(tier.sold || 0) + plan.quantity;
       }
       event.reservedTickets = Math.max(0, Number(event.reservedTickets || 0) - plan.quantity);
-      const totalSold = event.ticketTypes.reduce((sum, item) => sum + Number(item.sold || 0), 0);
-      if (totalSold >= event.capacity) event.status = "ENDED";
+      /* Selling out no longer ends the event — see payment.controller. */
       await event.save(session ? { session } : undefined);
     }
 

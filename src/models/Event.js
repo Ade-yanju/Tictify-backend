@@ -131,6 +131,9 @@ const eventSchema = new mongoose.Schema(
     /* Organizer choice: keep sold / remaining counts off the public page
        (and out of the public API). Sold-out still shows. */
     hideSoldCount: { type: Boolean, default: false },
+    /* Set when the organizer ends the event themselves, so the sold-out
+       repair never reopens an event someone chose to close. */
+    endedManually: { type: Boolean, default: false },
     affiliatePercent: { type: Number, min: 1, max: 50, default: 15 },
 
     /* Optional flexible payments. A reservation is held until this

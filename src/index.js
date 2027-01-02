@@ -40,6 +40,7 @@ import Feedback from "./models/Feedback.js";
 import { processPendingPayouts } from "./services/payoutQueue.service.js";
 import { reconcileAllSold } from "./services/soldReconcile.service.js";
 import { sendUpcomingEventReminders } from "./services/eventReminder.service.js";
+import { reopenSoldOutEvents } from "./utils/eventStatus.js";
 import {
   expireInstallmentPlans,
   sendInstallmentReminders,
@@ -133,6 +134,11 @@ console.log("MongoDB connected");
 // Apply the daily route+IP counter index if this collection was created by
 // an earlier page-only version of the tracker.
 await Promise.all([PageVisit.syncIndexes(), Feedback.syncIndexes()]);
+// Events that were marked ENDED only because they sold out go back to LIVE
+// while their end time is still ahead. Safe to run on every start.
+reopenSoldOutEvents()
+  .then((n) => n && console.log(`Reopened ${n} sold-out event(s) that had not ended yet`))
+  .catch((e) => console.error("REOPEN SOLD-OUT EVENTS:", e));
 
 // Bind explicitly to 0.0.0.0 so Render's port scanner always sees us
 app.listen(PORT, "0.0.0.0", () => {

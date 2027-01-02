@@ -295,7 +295,8 @@ export const getPublicEvents = async (_, res) => {
     await Event.updateMany(
       {
         endDate: { $lte: now },
-        status: { $ne: "ENDED" },
+        /* a cancelled event stays cancelled after its date */
+        status: { $nin: ["ENDED", "CANCELLED"] },
       },
       { status: "ENDED" },
     );
@@ -412,11 +413,23 @@ export const publishEvent = async (req, res) => {
 };
 
 export const endEvent = async (req, res) => {
-  const event = await findEventByIdOrSlug(req.params.id);
-  if (!event) return res.status(404).json({ message: "Event not found" });
-  event.status = "ENDED";
-  await event.save();
-  res.json({ message: "Event ended" });
+  try {
+    const event = await findEventByIdOrSlug(req.params.id);
+    /* Only the event's own organizer can end it */
+    if (!event || String(event.organizer) !== String(req.user?._id)) {
+      return res.status(404).json({ message: "Event not found" });
+    }
+    if (event.status === "CANCELLED") {
+      return res.status(400).json({ message: "A cancelled event can't be ended" });
+    }
+    event.status = "ENDED";
+    event.endedManually = true;
+    await event.save();
+    res.json({ message: "Event ended" });
+  } catch (err) {
+    console.error("END EVENT ERROR:", err);
+    res.status(500).json({ message: "Unable to end event" });
+  }
 };
 
 /* ================= DELETE EVENT ================= */

@@ -437,12 +437,7 @@ export const handlePaymentWebhook = async (req, res) => {
           const ticketConfig = tierConfig;
           if (ticketConfig) ticketConfig.sold += paidQty;
 
-          const totalSold = event.ticketTypes.reduce(
-            (sum, t) => sum + (t.sold || 0),
-            0,
-          );
-          if (totalSold >= event.capacity) event.status = "ENDED";
-
+          /* Selling out no longer ends the event — see payment.controller. */
           await event.save({ session });
         }
 

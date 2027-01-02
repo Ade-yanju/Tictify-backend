@@ -251,10 +251,6 @@ export async function createPaymentSession({
     );
     if (totalSold + qty > event.capacity) {
       const left = Math.max(0, event.capacity - totalSold);
-      if (left === 0) {
-        event.status = "ENDED";
-        await event.save();
-      }
       return {
         ok: false,
         status: 400,
@@ -755,12 +751,9 @@ export const paymentCallback = async (req, res) => {
       const ticketConfig = tierConfig;
       if (ticketConfig) ticketConfig.sold += paidQty;
 
-      const totalSold = event.ticketTypes.reduce(
-        (sum, t) => sum + (t.sold || 0),
-        0,
-      );
-      if (totalSold >= event.capacity) event.status = "ENDED";
-
+      /* Selling out no longer ends the event: "sold out" is worked out from
+         the counts, and the event stays LIVE so the organizer can still edit
+         it, add tickets and send reminders until it actually ends. */
       await event.save();
     }
 
