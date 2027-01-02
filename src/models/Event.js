@@ -128,6 +128,9 @@ const eventSchema = new mongoose.Schema(
     /* Affiliates: organizer opts in and sets the cut (% of ticket
        price, paid from the organizer's revenue) */
     affiliatesEnabled: { type: Boolean, default: false },
+    /* Organizer choice: keep sold / remaining counts off the public page
+       (and out of the public API). Sold-out still shows. */
+    hideSoldCount: { type: Boolean, default: false },
     affiliatePercent: { type: Number, min: 1, max: 50, default: 15 },
 
     /* Optional flexible payments. A reservation is held until this

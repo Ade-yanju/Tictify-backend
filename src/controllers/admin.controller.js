@@ -211,7 +211,7 @@ export const adminGuestDocument = async (req, res) => {
     if (!event) return res.status(404).json({ message: "Event not found" });
     const tickets = await Ticket.find(guestFilter(event._id, req.query)).select(GUEST_DOCUMENT_FIELDS).lean();
     const organizer = await User.findById(event.organizer).select("name").lean();
-    const filters = { kind: req.query.kind || "", status: req.query.status || "", q: req.query.q || "", answer: req.query.answer || "" };
+    const filters = { kind: req.query.kind || "", status: req.query.status || "", q: req.query.q || "", answer: req.query.answer || "", ticketType: req.query.ticketType || "" };
     res.setHeader("Cache-Control", "no-store");
     return res.json(buildGuestDocument({ event, organizerName: organizer?.name || "", tickets, filters }));
   } catch (err) {

@@ -173,7 +173,7 @@ export const getGuestList = async (req, res) => {
       }));
 
     return res.json({
-      event: { id: event._id, title: event.title, allowReentry: Boolean(event.allowReentry), questions: event.registrationQuestions || [] },
+      event: { id: event._id, title: event.title, allowReentry: Boolean(event.allowReentry), questions: event.registrationQuestions || [], ticketTypes: (event.ticketTypes || []).map((t) => t.name) },
       guests: guests.map((g) => ({ ...g, guestKind: g.guestKind || "PAID", movements: (g.movements || []).slice(-5) })),
       meta: { total, page, perPage, pageCount: Math.ceil(total / perPage) },
       summary: { byKind, breakdowns },
@@ -198,7 +198,7 @@ export const getGuestDocument = async (req, res) => {
     }
     const tickets = await Ticket.find(guestFilter(event._id, req.query)).select(GUEST_DOCUMENT_FIELDS).lean();
     const organizer = await User.findById(event.organizer).select("name").lean();
-    const filters = { kind: req.query.kind || "", status: req.query.status || "", q: req.query.q || "", answer: req.query.answer || "" };
+    const filters = { kind: req.query.kind || "", status: req.query.status || "", q: req.query.q || "", answer: req.query.answer || "", ticketType: req.query.ticketType || "" };
     res.setHeader("Cache-Control", "no-store");
     return res.json(buildGuestDocument({ event, organizerName: organizer?.name || "", tickets, filters }));
   } catch (err) {

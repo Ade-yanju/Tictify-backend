@@ -156,4 +156,33 @@ export function computeAvailability(event) {
   };
 }
 
+/* What the public may see when the organizer hides sold counts: whether
+   each tier can still be bought, a coarse "almost gone" hint and the most a
+   buyer can take in one order (capped at 10), but no sold, remaining or
+   capacity numbers. */
+export const LOW_STOCK_AT = 10;
+export function publicAvailability(event, availability = computeAvailability(event)) {
+  if (!event?.hideSoldCount) return availability;
+  return {
+    hidden: true,
+    soldOut: availability.soldOut,
+    tiers: availability.tiers.map((t) => ({
+      name: t.name,
+      soldOut: t.soldOut,
+      lowStock: !t.soldOut && t.remaining > 0 && t.remaining <= LOW_STOCK_AT,
+      maxPerOrder: t.soldOut ? 0 : t.remaining > 0 ? Math.min(10, t.remaining) : 10,
+    })),
+  };
+}
+
+/* Strip the count fields from a public event object (in place). */
+export function hideCounts(publicEvent) {
+  if (!publicEvent?.hideSoldCount) return publicEvent;
+  delete publicEvent.capacity;
+  delete publicEvent.reservedTickets;
+  delete publicEvent.ticketsSold;
+  publicEvent.ticketTypes = (publicEvent.ticketTypes || []).map(({ sold, reserved, quantity, ...tier }) => tier); // eslint-disable-line no-unused-vars
+  return publicEvent;
+}
+
 export default computeAvailability;

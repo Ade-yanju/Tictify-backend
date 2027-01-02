@@ -2,7 +2,7 @@ import mongoose from "mongoose";
 import { safeImageUrl } from "../utils/imageUpload.js";
 import Event from "../models/Event.js";
 import Payment from "../models/Payment.js";
-import { computeAvailability } from "../utils/availability.js";
+import { computeAvailability, hideCounts, publicAvailability } from "../utils/availability.js";
 import { buildEventSlug, findEventByIdOrSlug } from "../utils/resolveEvent.js";
 import { reconcileEventSold } from "../services/soldReconcile.service.js";
 import { sanitizeQuestions } from "../utils/registration.js";
@@ -197,6 +197,7 @@ export const createEvent = async (req, res) => {
       bannerFit: req.body.bannerFit === "contain" ? "contain" : "cover",
       affiliatesEnabled: Boolean(req.body.affiliatesEnabled),
       affiliatePercent: Math.min(50, Math.max(1, parseInt(req.body.affiliatePercent) || 15)),
+      hideSoldCount: Boolean(req.body.hideSoldCount),
       installmentsEnabled: allowInstallments,
       installmentMinimumPercent: minimumPercent,
       installmentDueAt: installmentDeadline,
@@ -321,6 +322,11 @@ export const getPublicEvents = async (_, res) => {
         const a = computeAvailability(event);
         const publicEvent = event.toObject();
         for (const field of PRIVATE_EVENT_FIELDS) delete publicEvent[field];
+        if (event.hideSoldCount) {
+          // The organizer hides counts: no sold / remaining numbers at all.
+          const pa = publicAvailability(event, a);
+          return { ...hideCounts(publicEvent), coHosts: undefined, lowStock: pa.tiers.some((t) => t.lowStock) && pa.tiers.every((t) => t.soldOut || t.lowStock) };
+        }
         return { ...publicEvent, coHosts: undefined, sold: a.totalSold, reserved: a.totalReserved, remaining: a.remaining };
       }),
     );
@@ -349,11 +355,10 @@ export const getEventById = async (req, res) => {
       await event.save();
     }
 
-    const sold = event.ticketTypes.reduce((sum, t) => sum + (t.sold || 0), 0);
     const availability = computeAvailability(event);
     const closeAt = salesCloseAt(event);
 
-    const publicEvent = event.toObject();
+    const publicEvent = hideCounts(event.toObject());
     for (const field of PRIVATE_EVENT_FIELDS) delete publicEvent[field];
 
     res.json({
@@ -367,8 +372,9 @@ export const getEventById = async (req, res) => {
       salesClosed: now >= closeAt,
       /* Sold/remaining per tier AND for the event, computed with the
          exact same arithmetic createPaymentSession uses to refuse a
-         purchase — so the page can never promise what checkout denies. */
-      availability,
+         purchase — so the page can never promise what checkout denies.
+         Without numbers when the organizer hides sold counts. */
+      availability: publicAvailability(event, availability),
     });
   } catch (err) {
     console.error("GET EVENT ERROR:", err);
@@ -630,6 +636,7 @@ export const updateEvent = async (req, res) => {
     if (guestSettingsError) return res.status(400).json({ message: guestSettingsError });
     if (b.bannerFit) event.bannerFit = b.bannerFit === "contain" ? "contain" : "cover";
     if (b.affiliatesEnabled != null) event.affiliatesEnabled = Boolean(b.affiliatesEnabled);
+    if (b.hideSoldCount != null) event.hideSoldCount = Boolean(b.hideSoldCount);
     if (b.affiliatePercent != null) {
       event.affiliatePercent = Math.min(50, Math.max(1, parseInt(b.affiliatePercent) || 15));
     }
@@ -694,15 +701,23 @@ export const updateEvent = async (req, res) => {
       event.capacity = cap;
     }
 
-    /* Per-tier edits, matched by name */
+    /* Per-tier edits, matched by name. Works on a LIVE event: a quantity
+       can go up any time, and down to what is already sold or held. */
     if (Array.isArray(b.ticketTypes)) {
       for (const edit of b.ticketTypes) {
         const tier = event.ticketTypes.find((t) => t.name === edit.name);
         if (!tier) continue;
         if (edit.price != null && Number(edit.price) >= 0) tier.price = Number(edit.price);
-        if (edit.quantity != null) {
-          const q = parseInt(edit.quantity);
-          if (Number.isInteger(q) && q >= (tier.sold || 0) + (tier.reserved || 0)) tier.quantity = q;
+        if (edit.quantity != null && edit.quantity !== "") {
+          const q = Number(edit.quantity);
+          const taken = (tier.sold || 0) + (tier.reserved || 0);
+          if (!Number.isInteger(q) || q < 1) {
+            return res.status(400).json({ message: `Enter a whole number of tickets for ${tier.name}` });
+          }
+          if (q < taken) {
+            return res.status(400).json({ message: `${tier.name} can't go below ${taken} — that many are already sold or held` });
+          }
+          tier.quantity = q;
         }
         if (edit.earlyBirdPrice === "" || edit.earlyBirdPrice === null) {
           tier.earlyBirdPrice = undefined;

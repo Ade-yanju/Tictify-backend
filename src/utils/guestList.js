@@ -18,6 +18,10 @@ export function guestFilter(eventId, query = {}) {
   else if (kind === "INVITED") filter.guestKind = { $in: ["INVITE", "COMPLIMENTARY", "PARTNER"] };
   else if (["INVITE", "COMPLIMENTARY", "PARTNER"].includes(kind)) filter.guestKind = kind;
 
+  // ?ticketType=VIP Table — one ticket tier (exact name)
+  const ticketType = String(query.ticketType || "").trim().slice(0, 120);
+  if (ticketType) filter.ticketType = ticketType;
+
   const status = String(query.status || "").toLowerCase();
   if (status === "admitted") filter.admittedCount = { $gt: 0 };
   else if (status === "not_admitted") filter.admittedCount = { $in: [0, null] };
